@@ -1,77 +1,43 @@
 -- NEXUS FINANCE | Juros, parcelas e cobrança por atraso — opcionais e configuráveis
 --
--- O que esta migração faz:
---   1. Cria a tabela user_settings (uma linha por usuário) com RLS.
---   2. Adiciona colunas de juros em receivables.
+-- Feita sobre o banco que já existe no projeto. Aproveita:
+--   receivables.monthly_interest_rate, late_interest_mode ('none' | 'daily_percent' | 'fixed_daily'),
+--   late_interest_rate, late_fee_fixed_daily; a tabela installments (parcelas);
+--   user_settings.default_monthly_interest_rate, default_late_interest_mode,
+--   default_late_interest_rate, default_late_fee_fixed_daily.
+--
+-- Acrescenta só o que falta:
+--   receivables: calc_version, interest_enabled, interest_mode, interest_period,
+--                interest_base, late_grace_days
+--   user_settings: default_interest_enabled, default_interest_mode,
+--                  default_interest_period, default_interest_base, default_late_grace_days
 --
 -- O que esta migração NÃO faz:
 --   - Não executa UPDATE/DELETE em nenhum dado existente.
---   - Não altera monthly_interest_rate, principal, payments ou status.
---   - Empréstimos já cadastrados recebem interest_enabled = false e
---     late_fee_enabled = false (valores padrão das novas colunas). Ou seja:
---     continuam exatamente como hoje — saldo = principal menos pagamentos — e a
---     taxa antiga permanece apenas como informação.
+--   - Não cria nem altera políticas RLS: as políticas *_owner_all existentes
+--     já cobrem as novas colunas (cada usuário só acessa as próprias linhas).
+--   - Registros já existentes recebem calc_version = 0, e o app os trata exatamente
+--     como antes (saldo = principal − pagamentos), sem aplicar juros nem atraso,
+--     mesmo que tenham taxas preenchidas. Só registros criados pelo app novo
+--     (calc_version = 1) usam o cálculo.
 --
 -- Pode ser executada mais de uma vez (idempotente).
 
--- 1) Preferências do usuário -------------------------------------------------
-create table if not exists public.user_settings (
-  user_id uuid primary key references auth.users (id) on delete cascade,
-  use_interest boolean not null default false,
-  default_interest_rate numeric(9,4) not null default 0
-    check (default_interest_rate >= 0 and default_interest_rate <= 1000),
-  default_interest_mode text not null default 'simple'
-    check (default_interest_mode in ('simple', 'compound', 'fixed')),
-  default_interest_period text not null default 'monthly'
-    check (default_interest_period in ('monthly', 'daily')),
-  default_interest_base text not null default 'balance'
-    check (default_interest_base in ('original', 'balance')),
-  default_late_fee_enabled boolean not null default false,
-  default_late_fee_type text not null default 'fixed_day'
-    check (default_late_fee_type in ('fixed_day', 'percent_day')),
-  default_late_fee_value numeric(12,4) not null default 0 check (default_late_fee_value >= 0),
-  default_late_grace_days integer not null default 0 check (default_late_grace_days between 0 and 365),
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-
--- Caso a tabela já exista de uma versão anterior desta migração:
-alter table public.user_settings
-  add column if not exists default_late_fee_enabled boolean not null default false,
-  add column if not exists default_late_fee_type text not null default 'fixed_day',
-  add column if not exists default_late_fee_value numeric(12,4) not null default 0,
-  add column if not exists default_late_grace_days integer not null default 0;
-
-alter table public.user_settings enable row level security;
-
-drop policy if exists "user_settings_select_own" on public.user_settings;
-create policy "user_settings_select_own" on public.user_settings
-  for select to authenticated using ((select auth.uid()) = user_id);
-
-drop policy if exists "user_settings_insert_own" on public.user_settings;
-create policy "user_settings_insert_own" on public.user_settings
-  for insert to authenticated with check ((select auth.uid()) = user_id);
-
-drop policy if exists "user_settings_update_own" on public.user_settings;
-create policy "user_settings_update_own" on public.user_settings
-  for update to authenticated
-  using ((select auth.uid()) = user_id)
-  with check ((select auth.uid()) = user_id);
-
--- 2) Juros por empréstimo ----------------------------------------------------
+-- 1) Empréstimos --------------------------------------------------------------
 alter table public.receivables
+  add column if not exists calc_version smallint not null default 0,
   add column if not exists interest_enabled boolean not null default false,
   add column if not exists interest_mode text,
   add column if not exists interest_period text,
   add column if not exists interest_base text,
-  add column if not exists installments integer,
-  add column if not exists late_fee_enabled boolean not null default false,
-  add column if not exists late_fee_type text,
-  add column if not exists late_fee_value numeric(12,4),
   add column if not exists late_grace_days integer not null default 0;
 
 do $$
 begin
+  if not exists (select 1 from pg_constraint where conname = 'receivables_calc_version_check') then
+    alter table public.receivables add constraint receivables_calc_version_check
+      check (calc_version in (0, 1));
+  end if;
   if not exists (select 1 from pg_constraint where conname = 'receivables_interest_mode_check') then
     alter table public.receivables add constraint receivables_interest_mode_check
       check (interest_mode is null or interest_mode in ('simple', 'compound', 'fixed'));
@@ -84,29 +50,45 @@ begin
     alter table public.receivables add constraint receivables_interest_base_check
       check (interest_base is null or interest_base in ('original', 'balance'));
   end if;
-  if not exists (select 1 from pg_constraint where conname = 'receivables_installments_check') then
-    alter table public.receivables add constraint receivables_installments_check
-      check (installments is null or installments between 1 and 360);
-  end if;
-  if not exists (select 1 from pg_constraint where conname = 'receivables_late_fee_check') then
-    alter table public.receivables add constraint receivables_late_fee_check
-      check (
-        (late_fee_type is null or late_fee_type in ('fixed_day', 'percent_day'))
-        and (late_fee_value is null or late_fee_value >= 0)
-        and late_grace_days between 0 and 365
-        and (not late_fee_enabled or (late_fee_type is not null and late_fee_value is not null))
-      );
-  end if;
-  -- Empréstimo com juros precisa ter modalidade definida.
   if not exists (select 1 from pg_constraint where conname = 'receivables_interest_enabled_mode_check') then
     alter table public.receivables add constraint receivables_interest_enabled_mode_check
       check (not interest_enabled or interest_mode is not null);
   end if;
+  if not exists (select 1 from pg_constraint where conname = 'receivables_late_grace_days_check') then
+    alter table public.receivables add constraint receivables_late_grace_days_check
+      check (late_grace_days between 0 and 365);
+  end if;
 end $$;
 
-comment on column public.receivables.interest_enabled is
-  'true = saldo calculado com juros pelo app. false = sem juros calculados (monthly_interest_rate, se houver, é apenas informativa).';
-comment on column public.receivables.installments is
-  'Número de parcelas mensais (null = sem parcelas). A 1ª vence em due_date (ou 1 mês após start_date).';
-comment on column public.receivables.late_fee_enabled is
-  'true = cobra por dia de atraso (late_fee_type/late_fee_value) após late_grace_days de tolerância.';
+comment on column public.receivables.calc_version is
+  '0 = registro anterior ao cálculo (saldo = principal − pagamentos). 1 = juros/atraso calculados pelo app conforme as colunas do registro.';
+comment on column public.receivables.late_grace_days is
+  'Dias de tolerância antes de começar a cobrança por atraso.';
+
+-- 2) Sugestões do usuário -----------------------------------------------------
+alter table public.user_settings
+  add column if not exists default_interest_enabled boolean not null default false,
+  add column if not exists default_interest_mode text not null default 'simple',
+  add column if not exists default_interest_period text not null default 'monthly',
+  add column if not exists default_interest_base text not null default 'balance',
+  add column if not exists default_late_grace_days integer not null default 0;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'user_settings_default_interest_mode_check') then
+    alter table public.user_settings add constraint user_settings_default_interest_mode_check
+      check (default_interest_mode in ('simple', 'compound', 'fixed'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'user_settings_default_interest_period_check') then
+    alter table public.user_settings add constraint user_settings_default_interest_period_check
+      check (default_interest_period in ('monthly', 'daily'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'user_settings_default_interest_base_check') then
+    alter table public.user_settings add constraint user_settings_default_interest_base_check
+      check (default_interest_base in ('original', 'balance'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'user_settings_default_late_grace_days_check') then
+    alter table public.user_settings add constraint user_settings_default_late_grace_days_check
+      check (default_late_grace_days between 0 and 365);
+  end if;
+end $$;

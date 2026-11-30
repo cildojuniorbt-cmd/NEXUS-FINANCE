@@ -17,17 +17,18 @@
 //
 // VENCIMENTOS
 //   - Juros (simple/compound) vencem a cada mês completo desde a data do empréstimo.
-//   - Parcelado em N vezes: o valor emprestado (mais o juro fixo, se houver) é dividido
-//     em N parcelas mensais; a 1ª vence na data de vencimento informada (ou 1 mês após
-//     o empréstimo, se não houver). Quando a última parcela vence, tudo venceu.
+//   - Parcelado: usa as parcelas da tabela installments (valor e vencimento de cada uma).
+//     Ao cadastrar, o valor emprestado (mais o juro fixo, se houver) é dividido em N
+//     parcelas mensais; a 1ª vence na data informada (ou 1 mês após o empréstimo).
+//     Quando a última parcela vence, tudo venceu.
 //   - Sem parcelas: tudo vence na data de vencimento, se houver.
 //
 // ATRASO (opcional)
 //   - Quem paga até o vencimento não paga atraso.
 //   - Com tolerância de X dias, a cobrança só começa depois desses X dias
 //     e conta apenas os dias após a tolerância.
-//   - Cada dia de atraso cobra: percent_day -> % do valor vencido e não pago;
-//     fixed_day -> valor fixo em R$. Não há atraso sobre atraso.
+//   - Cada dia de atraso cobra: daily_percent -> % do valor vencido e não pago;
+//     fixed_daily   -> valor fixo em R$. Não há atraso sobre atraso.
 //
 // PAGAMENTOS quitam nesta ordem: atraso -> juros -> valor emprestado.
 // Quando tudo é quitado, nada mais corre.
@@ -35,7 +36,8 @@
 export type InterestMode = 'simple' | 'compound' | 'fixed'
 export type InterestPeriod = 'monthly' | 'daily'
 export type InterestBase = 'original' | 'balance'
-export type LateFeeType = 'percent_day' | 'fixed_day'
+export type LateFeeType = 'daily_percent' | 'fixed_daily'
+export type LateMode = 'none' | LateFeeType
 
 export type InterestTerms = {
   enabled: boolean
@@ -46,35 +48,36 @@ export type InterestTerms = {
 }
 export type LateFee = { enabled: boolean; type: LateFeeType; value: number; graceDays: number }
 
+// Espelha as colunas de public.user_settings usadas pelo app.
 export type UserSettings = {
-  use_interest: boolean
-  default_interest_rate: number
+  default_interest_enabled: boolean
+  default_monthly_interest_rate: number
   default_interest_mode: InterestMode
   default_interest_period: InterestPeriod
   default_interest_base: InterestBase
-  default_late_fee_enabled: boolean
-  default_late_fee_type: LateFeeType
-  default_late_fee_value: number
+  default_late_interest_mode: LateMode
+  default_late_interest_rate: number
+  default_late_fee_fixed_daily: number
   default_late_grace_days: number
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
-  use_interest: false,
-  default_interest_rate: 0,
+  default_interest_enabled: false,
+  default_monthly_interest_rate: 0,
   default_interest_mode: 'simple',
   default_interest_period: 'monthly',
   default_interest_base: 'balance',
-  default_late_fee_enabled: false,
-  default_late_fee_type: 'fixed_day',
-  default_late_fee_value: 0,
+  default_late_interest_mode: 'none',
+  default_late_interest_rate: 0,
+  default_late_fee_fixed_daily: 0,
   default_late_grace_days: 0,
 }
-export const NO_LATE_FEE: LateFee = { enabled: false, type: 'fixed_day', value: 0, graceDays: 0 }
+export const NO_LATE_FEE: LateFee = { enabled: false, type: 'fixed_daily', value: 0, graceDays: 0 }
 
 export const MODE_LABEL: Record<InterestMode, string> = { simple: 'Simples', compound: 'Juros sobre juros', fixed: 'Fixo (único)' }
 export const PERIOD_LABEL: Record<InterestPeriod, string> = { monthly: 'Meses completos', daily: 'Por dia (proporcional)' }
 export const BASE_LABEL: Record<InterestBase, string> = { original: 'Sobre o valor emprestado', balance: 'Sobre o que ainda falta pagar' }
-export const LATE_TYPE_LABEL: Record<LateFeeType, string> = { fixed_day: 'R$ por dia', percent_day: '% por dia sobre o valor atrasado' }
+export const LATE_TYPE_LABEL: Record<LateFeeType, string> = { fixed_daily: 'R$ por dia', daily_percent: '% por dia sobre o valor atrasado' }
 
 // Jeitos de cobrar em linguagem simples (o que aparece no formulário).
 export type PlanKind = 'none' | 'interest_only' | 'fixed' | 'custom'
@@ -148,7 +151,22 @@ export function termsActive(t: InterestTerms) {
   return t.enabled && Number(t.rate) > 0
 }
 
-export type ScheduleOptions = { dueDate?: string | null; installments?: number | null; lateFee?: LateFee }
+export type ScheduleItem = { due_date: string; amount_due: number }
+export type ScheduleOptions = { dueDate?: string | null; schedule?: ScheduleItem[]; lateFee?: LateFee }
+
+export function addMonthsIso(iso: string, n: number) {
+  return isoFromDay(anniversary(iso.slice(0, 10), n))
+}
+// Divide o total em N parcelas mensais (centavos de diferença vão na última).
+export function buildInstallments(total: number, n: number, firstDueIso: string): ScheduleItem[] {
+  const N = Math.max(1, Math.floor(n))
+  const cents = Math.round(total * 100)
+  const base = Math.floor(cents / N)
+  return Array.from({ length: N }, (_, i) => ({
+    due_date: addMonthsIso(firstDueIso, i),
+    amount_due: (i === N - 1 ? cents - base * (N - 1) : base) / 100,
+  }))
+}
 
 export function computeBalance(
   principal: number,
@@ -195,9 +213,8 @@ export function computeBalance(
   const end = Math.max(asOf, lastPay)
 
   // Vencimentos.
-  const N = opts.installments && opts.installments > 0 ? Math.floor(opts.installments) : 0
-  const firstDueIso = opts.dueDate ? opts.dueDate.slice(0, 10) : isoFromDay(anniversary(start, 1))
-  const installmentDays = N ? Array.from({ length: N }, (_, i) => anniversary(firstDueIso, i)) : []
+  const schedule = (opts.schedule || []).map(it => ({ day: dayNumber(it.due_date), amount: Number(it.amount_due) || 0 })).sort((a, b) => a.day - b.day)
+  const N = schedule.length
   const finalDue = opts.dueDate ? dayNumber(opts.dueDate) : null
   const J = fixed ? P * r : 0
 
@@ -240,9 +257,9 @@ export function computeBalance(
     if (!fixed) for (let i = snapshots.length - 1; i >= 0; i--) if (snapshots[i][0] <= ref) { interestDue = snapshots[i][1]; break }
     let scheduled = 0
     if (N) {
-      const k = installmentDays.filter(x => x <= ref).length
+      let k = 0
+      for (const it of schedule) if (it.day <= ref) { scheduled += it.amount; k++ }
       if (k === N) return P + interestTotal
-      scheduled = ((P + J) * k) / N
     }
     return interestDue + scheduled
   }
@@ -261,7 +278,7 @@ export function computeBalance(
     if (late) {
       overdue = Math.max(0, dueAt(d - late.graceDays - 1) - paidNonFee)
       if (overdue > EPS) {
-        const add = late.type === 'percent_day' ? overdue * (Number(late.value) / 100) : Number(late.value)
+        const add = late.type === 'daily_percent' ? overdue * (Number(late.value) / 100) : Number(late.value)
         fee += add; feeTotal += add; daysLate++
       } else daysLate = 0
     } else {
@@ -286,7 +303,7 @@ export function describeTerms(t: InterestTerms, legacyRate?: number) {
 
 export function describeLateFee(l: LateFee) {
   if (!l.enabled || !(Number(l.value) > 0)) return ''
-  const v = l.type === 'percent_day' ? `${Number(l.value)}% ao dia` : `${brl(Number(l.value))} por dia`
+  const v = l.type === 'daily_percent' ? `${Number(l.value)}% ao dia` : `${brl(Number(l.value))} por dia`
   return `Atraso: ${v}${l.graceDays ? ` após ${l.graceDays} dia(s) de tolerância` : ''}`
 }
 
