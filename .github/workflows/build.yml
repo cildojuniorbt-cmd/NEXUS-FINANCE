@@ -24,3 +24,5 @@ jobs:
         run: npm install
       - name: Verificar TypeScript e compilar
         run: npm run build
+      - name: Testar cálculo de juros
+        run: npm test
