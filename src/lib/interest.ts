@@ -193,8 +193,9 @@ export function computeBalance(
     }
   }
 
-  // Sem juros e sem atraso: comportamento original do app (principal − pagamentos).
-  if (!active && !late) return result(Math.max(0, P - paidAll), 0, 0, 0, 0, 0, 0)
+  // Sem juros, sem atraso e sem data de vencimento: comportamento original do app (principal − pagamentos).
+  // Com vencimento ou parcelas, segue o cálculo abaixo para saber se há valor vencido (status Atrasado).
+  if (!active && !late && !opts.dueDate && !(opts.schedule && opts.schedule.length)) return result(Math.max(0, P - paidAll), 0, 0, 0, 0, 0, 0)
 
   const r = active ? Number(terms.rate) / 100 : 0
   const fixed = active && terms.mode === 'fixed'
