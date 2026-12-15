@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildInstallments, computeBalance, fullMonthsBetween } from '../src/lib/interest.ts'
+import { buildInstallments, computeBalance, fullMonthsBetween, nextMonthlyAfter } from '../src/lib/interest.ts'
 import type { InterestTerms } from '../src/lib/interest.ts'
 
 const T = (over: Partial<InterestTerms>): InterestTerms => ({ enabled: true, rate: 10, mode: 'simple', period: 'monthly', base: 'original', ...over })
@@ -178,4 +178,11 @@ test('sem juros, vencimento no futuro: não está atrasado', () => {
   const b = computeBalance(1000, T({ enabled: false }), [], '2026-01-01', '2026-01-20', { dueDate: '2026-02-01' })
   assert.equal(b.overdue, 0)
   assert.equal(b.outstanding, 1000)
+})
+
+test('próximo vencimento dos juros: aniversário mensal a partir de hoje', () => {
+  assert.equal(nextMonthlyAfter('2026-09-12', '2026-12-12'), '2026-12-12')
+  assert.equal(nextMonthlyAfter('2026-09-12', '2026-12-13'), '2027-01-12')
+  assert.equal(nextMonthlyAfter('2026-01-31', '2026-02-10'), '2026-02-28')
+  assert.equal(nextMonthlyAfter('2026-12-10', '2026-12-10'), '2027-01-10')
 })
