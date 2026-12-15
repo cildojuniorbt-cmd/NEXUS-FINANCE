@@ -39,3 +39,4 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:#0f2740}
 .voice-examples{display:grid;gap:6px}.voice-examples span{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#6e89a3}.voice-examples button{text-align:left;border:1px solid #1e3a53;background:#08192b;color:#b9cfe0;border-radius:8px;padding:9px 11px;font-size:12px;cursor:pointer}.voice-examples button:hover{border-color:#27b9df}
 .voice-note{font-size:10px;color:#6e89a3;text-align:center}
 @media(max-width:720px){.voice-fab{right:14px;bottom:84px;padding:14px}.voice-fab span{display:none}.voice-actions .primary{font-size:13px}}
+.voice-chips{display:flex;flex-wrap:wrap;gap:6px}.voice-chips button{border:1px solid #1e4a66;background:#08192b;color:#9fe6f7;border-radius:999px;padding:7px 12px;font-size:12px;cursor:pointer}.voice-chips button:hover{border-color:#27b9df;background:#0c2740}

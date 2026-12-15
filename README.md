@@ -27,20 +27,22 @@ Primeira estrutura do frontend. Recursos financeiros dependem de autenticação 
 ## Testes
 `npm test` roda os testes de cálculo (`tests/`).
 
-## Assistente de voz
+## Assessor NEXUS (voz e texto)
 
-Botão **Falar** (canto inferior direito): a pessoa fala ou digita o pedido, o app mostra um cartão editável e só grava ao tocar em **Confirmar**.
+Botão **Falar** (canto inferior direito): a pessoa fala ou digita do seu jeito, o assessor entende, pergunta o que faltar e mostra um cartão editável. Só grava ao tocar em **Confirmar**.
 
-Entende: registrar empréstimo (cadastra a pessoa se for nova), recebimento, despesa e pessoa; consultar quanto alguém deve, quem está atrasado, total a receber, próximos vencimentos e resumo do mês; abrir relatório.
+**Funciona de graça e sem internet.** Quem entende os pedidos é o "cérebro" local em `src/lib/brain.ts` (regras em português, sem IA paga):
 
-- Fala → texto: reconhecimento de voz do navegador (Chrome/Edge/Android; no iPhone pode variar). Sem suporte, dá para digitar.
-- Texto → ação: Edge Function `supabase/functions/assistente` chama a API da Anthropic com *tool use*. A função **não grava dados**; quem grava é o app, com a sessão do usuário (RLS).
-- Consultas são respondidas pelo app com os números calculados localmente (a IA só identifica a pergunta).
+- Registrar: empréstimo ("emprestei 500 pro Lucas, anota aí" — cadastra a pessoa se for nova; juros, parcelas, vencimento, multa por dia, "ele vai devolver 1200"), "fulano me deve 300", recebimento ("a Maria me pagou 200 no Pix", "o João quitou"), despesa ("gastei 45 no almoço ontem", com categoria automática) e contato ("cadastra a Fernanda, telefone ...").
+- Perguntar: quanto alguém deve ou já pagou, quem deve, quem deve mais, quem está atrasado, o que vence, quanto tem a receber, quanto gastou / recebeu / emprestou no mês, com o que mais gastou, resumo do mês.
+- Abrir telas e relatórios ("abre as despesas", "relatório de novembro").
+- Conversa: cumprimentos, ajuda, pergunta o que faltou ("Qual foi o valor?") e sempre sugere comandos quando não entende.
+- Entende números por extenso ("dois mil e quinhentos", "5 mil"), datas ("ontem", "dia 10", "sexta", "10/01"), nomes sem acento, apelidos e pequenos erros.
+- Guarda os últimos pedidos como atalhos (no próprio aparelho).
+- Fala → texto usa o reconhecimento de voz do navegador (Chrome/Edge/Android; no iPhone pode variar). Sem suporte, dá para digitar.
 
-### Ativar
+Testes: `tests/brain.test.ts`.
 
-1. Rodar `supabase/migrations/20261215120000_assistant_usage.sql` no SQL Editor (contador de uso diário).
-2. Supabase → **Edge Functions** → **Deploy a new function** → **Via Editor**, nome `assistente`, colar `supabase/functions/assistente/index.ts` e publicar.
-3. Supabase → **Edge Functions → Secrets**: `ANTHROPIC_API_KEY` (obrigatório). Opcionais: `ASSISTANT_MODEL` (padrão `claude-haiku-5-5`) e `ASSISTANT_DAILY_LIMIT` (padrão 60 comandos por usuário por dia).
+### IA paga opcional
 
-Sem a chave, o botão aparece e o app avisa que o assistente ainda não foi ativado.
+`supabase/functions/assistente` (Claude API) só é consultada quando o cérebro local não entende, e só se o app for gerado com `VITE_ASSISTANT_AI=on`. Para ativar: rodar `supabase/migrations/20261215120000_assistant_usage.sql`, publicar a função `assistente` e criar o segredo `ANTHROPIC_API_KEY` (opcionais: `ASSISTANT_MODEL`, `ASSISTANT_DAILY_LIMIT`).

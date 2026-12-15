@@ -1,10 +1,13 @@
-// Assistente de voz do NEXUS FINANCE.
-// Ouve (ou recebe digitado) um pedido, pergunta à função "assistente" qual ação é,
-// mostra um cartão editável e só grava depois que a pessoa toca em "Confirmar".
+// Assessor do NEXUS FINANCE.
+// Ouve (ou recebe digitado) um pedido, entende com o "cérebro" local (src/lib/brain.ts,
+// gratuito e sem internet), conversa quando falta algo, mostra um cartão editável e só
+// grava depois que a pessoa toca em "Confirmar". A IA paga (Edge Function) é opcional e
+// só é consultada quando o cérebro local não entende.
 import { useEffect, useRef, useState } from 'react'
 import { Check, Mic, MicOff, Send, Volume2, VolumeX } from 'lucide-react'
-import { ERROR_TEXT, paymentAmount, planFromVoice, resolveLoan, resolvePerson, validDate } from './lib/assistant'
-import type { AssistantAction, LoanPlanLike, VoiceQuery } from './lib/assistant'
+import { paymentAmount, planFromVoice, resolveLoan, resolvePerson, validDate } from './lib/assistant'
+import type { AssistantAction, LoanPlanLike, Pending, Screen, VoiceQuery } from './lib/assistant'
+import { think } from './lib/brain'
 import { describeLateFee, describeTerms, interestPreview } from './lib/interest'
 
 type PersonLite = { id: string; full_name: string }
@@ -18,9 +21,9 @@ type Draft =
   | { kind: 'payment'; d: PayDraft }
   | { kind: 'expense'; d: ExpenseDraft }
   | { kind: 'person'; d: PersonDraft }
-  | { kind: 'answer'; text: string; go?: () => void; goLabel?: string }
-  | { kind: 'message'; text: string }
-  | { kind: 'done'; text: string }
+  | { kind: 'answer'; text: string; go?: () => void; goLabel?: string; suggestions?: string[] }
+  | { kind: 'message'; text: string; suggestions?: string[] }
+  | { kind: 'done'; text: string; suggestions?: string[] }
 
 export type AssistantProps = {
   people: PersonLite[]
@@ -29,13 +32,26 @@ export type AssistantProps = {
   today: string
   basePlan: LoanPlanLike
   money: (v: number) => string
-  ask: (text: string, context: unknown) => Promise<{ data?: AssistantAction; error?: string }>
+  /** IA paga opcional: só usada quando o cérebro local não entende. */
+  ask?: (text: string, context: unknown) => Promise<{ data?: AssistantAction; error?: string }>
+  onNavigate: (screen: Screen) => void
   answer: (q: VoiceQuery) => { text: string; go?: () => void; goLabel?: string }
   onReport: (mes: string) => void
   onCreatePerson: (name: string, phone: string) => Promise<string | null>
   onCreateLoan: (p: { personId: string; title: string; amount: number; start: string; due: string; plan: LoanPlanLike }) => Promise<boolean>
   onCreatePayment: (loanId: string, amount: number, date: string, notes: string) => Promise<boolean>
   onCreateExpense: (p: { description: string; amount: number; category: string; date: string }) => Promise<boolean>
+}
+
+const RECENT_KEY = 'nexus-voice-recent'
+function readRecent(): string[] {
+  try { const v = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); return Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(0, 6) : [] } catch { return [] }
+}
+function saveRecent(text: string) {
+  try {
+    const list = [text, ...readRecent().filter(x => x.toLowerCase() !== text.toLowerCase())].slice(0, 6)
+    localStorage.setItem(RECENT_KEY, JSON.stringify(list))
+  } catch { /* sem armazenamento */ }
 }
 
 const EXAMPLES = [
@@ -64,6 +80,9 @@ export default function Assistant(props: AssistantProps) {
   const [saving, setSaving] = useState(false)
   const [speakOn, setSpeakOn] = useState(readSpeakPref)
   const [micError, setMicError] = useState('')
+  const [pending, setPending] = useState<Pending | null>(null)
+  const [recent, setRecent] = useState<string[]>(readRecent)
+  const lastText = useRef('')
   const recRef = useRef<any>(null)
   const supported = typeof window !== 'undefined' && !!((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)
 
@@ -129,23 +148,24 @@ export default function Assistant(props: AssistantProps) {
 
   async function send(text: string) {
     setHeard(text)
+    lastText.current = text
     setPhase('thinking')
     setDraft(null)
-    const context = {
-      hoje: today,
-      pessoas: people.map(p => ({ id: p.id, nome: p.full_name })),
-      registros: openLoans.map(l => ({ id: l.id, pessoa_id: l.person_id, descricao: l.title, pendente: l.outstanding })),
+    let action = think(text, { today, people, openLoans }, pending)
+    if (action.action === 'nao_entendi' && props.ask) {
+      const context = {
+        hoje: today,
+        pessoas: people.map(p => ({ id: p.id, nome: p.full_name })),
+        registros: openLoans.map(l => ({ id: l.id, pessoa_id: l.person_id, descricao: l.title, pendente: l.outstanding })),
+      }
+      const res = await props.ask(text, context)
+      if (res.data && res.data.action !== 'nao_entendi') action = res.data
     }
-    const res = await props.ask(text, context)
-    if (!res.data) {
-      const msg = ERROR_TEXT[res.error || 'network'] || ERROR_TEXT.network
-      setDraft({ kind: 'message', text: msg })
-      setPhase('result')
-      return
-    }
-    applyAction(res.data)
+    setPending(action.action === 'perguntar' ? action.input.pendente : null)
+    applyAction(action)
     setPhase('result')
   }
+  function remember() { saveRecent(lastText.current); setRecent(readRecent()) }
 
   function applyAction(a: AssistantAction) {
     switch (a.action) {
@@ -191,14 +211,25 @@ export default function Assistant(props: AssistantProps) {
         const r = props.answer(a.input)
         setDraft({ kind: 'answer', ...r })
         speak(r.text)
+        remember()
         break
       }
       case 'abrir_relatorio':
+        remember()
         props.onReport(a.input.mes)
         break
+      case 'navegar':
+        remember()
+        props.onNavigate(a.input.tela)
+        break
+      case 'conversa':
+      case 'perguntar':
+        setDraft({ kind: 'answer', text: a.input.mensagem, suggestions: a.input.sugestoes })
+        speak(a.input.mensagem)
+        break
       default:
-        setDraft({ kind: 'message', text: a.input?.mensagem || 'Não entendi. Pode repetir de outro jeito?' })
-        speak(a.input?.mensagem || 'Não entendi. Pode repetir?')
+        setDraft({ kind: 'message', text: a.input.mensagem || 'Não entendi. Pode repetir de outro jeito?', suggestions: a.input.sugestoes })
+        speak(a.input.mensagem || 'Não entendi. Pode repetir?')
     }
   }
 
@@ -226,7 +257,7 @@ export default function Assistant(props: AssistantProps) {
         ok = !!(await props.onCreatePerson(draft.d.name.trim(), draft.d.phone.trim()))
       }
     } finally { setSaving(false) }
-    if (ok) { setDraft({ kind: 'done', text: 'Pronto, registrado.' }); speak('Pronto, registrado.') }
+    if (ok) { remember(); setDraft({ kind: 'done', text: 'Pronto, anotado.', suggestions: ['Quanto tenho a receber?', 'Quem está atrasado?'] }); speak('Pronto, anotado.') }
   }
 
   const loanOptions = (personId: string) => openLoans.filter(l => l.person_id === personId)
@@ -254,7 +285,7 @@ export default function Assistant(props: AssistantProps) {
         aria-label={phase === 'listening' ? 'Parar de ouvir' : 'Falar'}
       >{phase === 'listening' ? <MicOff size={30} /> : <Mic size={30} />}</button>
       <div className="assistant-status">
-        <b>{phase === 'listening' ? 'Estou ouvindo…' : phase === 'thinking' ? 'Entendendo o pedido…' : 'Toque no microfone e fale'}</b>
+        <b>{phase === 'listening' ? 'Estou ouvindo…' : phase === 'thinking' ? 'Entendendo o pedido…' : pending ? 'Toque no microfone e responda' : 'Toque no microfone e fale'}</b>
         <span>{heard ? `“${heard}”` : supported ? 'Ex.: “' + EXAMPLES[0] + '”' : 'Seu navegador não tem reconhecimento de voz. Digite abaixo.'}</span>
       </div>
       <button type="button" className="icon-mini" onClick={toggleSpeak} aria-label={speakOn ? 'Desligar respostas em voz alta' : 'Ligar respostas em voz alta'} title={speakOn ? 'Respostas em voz alta: ligado' : 'Respostas em voz alta: desligado'}>{speakOn ? <Volume2 size={15} /> : <VolumeX size={15} />}</button>
@@ -328,16 +359,18 @@ export default function Assistant(props: AssistantProps) {
     {draft?.kind === 'answer' && <div className="voice-answer"><p>{draft.text}</p>{draft.go && <button type="button" className="text-button" onClick={draft.go}>{draft.goLabel || 'Ver'}</button>}</div>}
     {draft?.kind === 'message' && <div className="voice-answer muted-answer"><p>{draft.text}</p></div>}
     {draft?.kind === 'done' && <div className="voice-answer success"><Check size={18} /><p>{draft.text}</p></div>}
+    {draft && 'suggestions' in draft && draft.suggestions && draft.suggestions.length > 0 && <div className="voice-chips">{draft.suggestions.map(x => <button type="button" key={x} onClick={() => send(x)}>{x}</button>)}</div>}
 
     {draft && ['loan', 'payment', 'expense', 'person'].includes(draft.kind) && <div className="voice-actions">
       <button type="button" className="primary wide" disabled={!canConfirm} onClick={confirm}><Check size={16} /> {saving ? 'Salvando…' : 'Confirmar'}</button>
-      <button type="button" className="secondary-button" onClick={() => { setDraft(null); setHeard(''); setPhase('idle') }}>Cancelar</button>
+      <button type="button" className="secondary-button" onClick={() => { setDraft(null); setHeard(''); setPending(null); setPhase('idle') }}>Cancelar</button>
     </div>}
 
     <form className="voice-type" onSubmit={e => { e.preventDefault(); if (typed.trim()) { const t = typed.trim(); setTyped(''); send(t) } }}>
-      <input value={typed} onChange={e => setTyped(e.target.value)} placeholder="Ou digite o pedido…" disabled={phase === 'thinking'} />
+      <input value={typed} onChange={e => setTyped(e.target.value)}  placeholder={pending ? 'Ou digite a resposta…' : 'Ou digite o pedido…'} disabled={phase === 'thinking'} />
       <button type="submit" className="icon-button" aria-label="Enviar" disabled={!typed.trim() || phase === 'thinking'}><Send size={16} /></button>
     </form>
+    {!draft && phase === 'idle' && recent.length > 0 && <div className="voice-examples"><span>Seus últimos pedidos:</span><div className="voice-chips">{recent.map(x => <button type="button" key={x} onClick={() => send(x)}>{x}</button>)}</div></div>}
     {!draft && phase === 'idle' && <div className="voice-examples"><span>Você pode dizer:</span>{EXAMPLES.map(x => <button type="button" key={x} onClick={() => send(x)}>“{x}”</button>)}</div>}
     <small className="voice-note">Nada é salvo sem você tocar em Confirmar.</small>
   </div>

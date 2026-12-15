@@ -332,6 +332,50 @@ export default function App(){
       return {text:`Nos próximos 7 dias: ${soon.slice(0,5).map(x=>`${personNameOf(x.r.person_id)} em ${dateBR(x.d)}`).join('; ')}.`,go:()=>{close();setShowAlerts(true)},goLabel:'Ver vencimentos'}
     }
     const ym=q.mes&&/^\d{4}-\d{2}$/.test(q.mes)?q.mes:today().slice(0,7)
+    const all=q.mes==='all'
+    const inPeriod=(d?:string|null)=>all||(d||'').slice(0,7)===ym
+    const periodName=all?'No total':monthLabel(ym)
+    const debtors=people.map(p=>{const ls=openLoansOf(p.id);return {p,open:ls.reduce((a,r)=>a+balanceOf(r).outstanding,0),late:ls.reduce((a,r)=>a+balanceOf(r).overdue,0)}}).filter(x=>x.open>0).sort((a,b)=>b.open-a.open)
+    if(q.tipo==='quem_deve'){
+      if(!debtors.length)return {text:'Ninguém te deve nada no momento.'}
+      return {text:`${plural(debtors.length,'pessoa te deve','pessoas te devem')}: ${debtors.slice(0,5).map(x=>`${x.p.full_name}, ${money(x.open)}`).join('; ')}${debtors.length>5?' e outras':''}.`,go:()=>{close();setTab('receivables');setLoanFilter('pending');setQuery('')},goLabel:'Ver valores'}
+    }
+    if(q.tipo==='maior_devedor'){
+      if(!debtors.length)return {text:'Ninguém te deve nada no momento.'}
+      const top=debtors[0]
+      return {text:`Quem mais te deve é ${top.p.full_name}: ${money(top.open)}${top.late>0?`, com ${money(top.late)} vencido`:''}.`,go:()=>{close();setTab('receivables');setLoanFilter('pending');setQuery(top.p.full_name)},goLabel:'Ver detalhes'}
+    }
+    if(q.tipo==='pago_pessoa'){
+      const p=resolvePerson(people,q.pessoa_id,q.pessoa_nome)
+      if(!p)return {text:q.pessoa_nome?`Não achei ${q.pessoa_nome} na sua lista de pessoas.`:'De qual pessoa você quer saber?'}
+      const ids=new Set(receivables.filter(r=>r.person_id===p.id).map(r=>r.id))
+      const paid=payments.filter(x=>ids.has(x.receivable_id)&&(!q.mes||inPeriod(x.payment_date))).reduce((a,x)=>a+Number(x.amount),0)
+      return {text:paid>0?`${p.full_name} já te pagou ${money(paid)}${q.mes&&!all?` em ${monthLabel(ym).toLowerCase()}`:''}.`:`${p.full_name} ainda não fez nenhum pagamento${q.mes&&!all?' nesse mês':''}.`}
+    }
+    if(q.tipo==='gastos_mes'){
+      const list=expenses.filter(e=>inPeriod(e.expense_date))
+      const total=list.reduce((a,e)=>a+Number(e.amount),0)
+      return {text:total>0?`${periodName} você gastou ${money(total)} em ${plural(list.length,'despesa','despesas')}.`:`${periodName} não há despesas registradas.`,go:()=>{close();setTab('expenses')},goLabel:'Ver despesas'}
+    }
+    if(q.tipo==='gastos_categoria'){
+      const by:Record<string,number>={}
+      for(const e of expenses.filter(e=>inPeriod(e.expense_date)))by[e.category||'Geral']=(by[e.category||'Geral']||0)+Number(e.amount)
+      const top=Object.entries(by).sort((a,b)=>b[1]-a[1])
+      if(!top.length)return {text:`${periodName} não há despesas registradas.`}
+      return {text:`${periodName} você mais gastou com ${top[0][0]}: ${money(top[0][1])}.${top[1]?` Depois vem ${top[1][0]}, com ${money(top[1][1])}.`:''}`,go:()=>{close();setPeriod(all?'all':ym);setTab('reports')},goLabel:'Abrir relatório'}
+    }
+    if(q.tipo==='recebido_mes'){
+      const total=payments.filter(x=>inPeriod(x.payment_date)).reduce((a,x)=>a+Number(x.amount),0)
+      return {text:total>0?`${periodName} você recebeu ${money(total)}.`:`${periodName} ainda não entrou nenhum recebimento.`,go:()=>{close();setPeriod(all?'all':ym);setTab('reports')},goLabel:'Abrir relatório'}
+    }
+    if(q.tipo==='emprestado'){
+      const list=activeLoans.filter(r=>!q.mes||inPeriod(r.start_date))
+      const total=list.reduce((a,r)=>a+Number(r.principal),0)
+      return {text:total>0?`${q.mes&&!all?`${periodName} você`:'Você já'} emprestou ${money(total)} em ${plural(list.length,'empréstimo','empréstimos')}.`:'Nenhum empréstimo nesse período.',go:()=>{close();setTab('receivables');setLoanFilter('all');setQuery('')},goLabel:'Ver valores'}
+    }
+    if(q.tipo==='pessoas'){
+      return {text:people.length?`Você tem ${plural(people.length,'pessoa cadastrada','pessoas cadastradas')}, e ${plural(debtors.length,'delas te deve','delas te devem')} no momento.`:'Você ainda não cadastrou ninguém.',go:()=>{close();setTab('people')},goLabel:'Ver pessoas'}
+    }
     const rec=payments.filter(p=>p.payment_date.slice(0,7)===ym).reduce((a,p)=>a+Number(p.amount),0)
     const exp=expenses.filter(e=>e.expense_date.slice(0,7)===ym).reduce((a,e)=>a+Number(e.amount),0)
     const lent=activeLoans.filter(r=>(r.start_date||'').slice(0,7)===ym).reduce((a,r)=>a+Number(r.principal),0)
@@ -356,7 +400,7 @@ export default function App(){
   {tab==='settings'&&<section className="panel page-panel"><div className="panel-head"><div><h3>Configurações</h3><p>Preferências e segurança da conta</p></div></div><div className="setting-row"><div className="setting-icon"><Settings/></div><div><b>Conta conectada</b><small>{session.user.email}</small></div><span className="status-ok"><Check size={14}/> Protegida</span></div><div className="setting-row"><div className="setting-icon"><Activity/></div><div><b>Banco de dados</b><small>Supabase PostgreSQL com políticas de acesso por usuário</small></div><span className="status-ok">Conectado</span></div><div className="settings-section"><div className="section-title"><BadgePercent size={17}/><div><b>Sugestão para novos empréstimos</b><small>Em cada empréstimo você escolhe se terá juros, parcelas e cobrança por atraso. Aqui fica só o que vem pré-selecionado. Alterar não modifica empréstimos já cadastrados.</small></div></div>{settingsReady?<><PlanChoice value={settingsToPlan(settingsDraft)} onChange={p=>setSettingsDraft(planToSettings(p))} idPrefix="settings"/><button className="primary" onClick={()=>saveSettings(settingsDraft)}><Check size={16}/> Salvar sugestão</button></>:<div className="alert">As configurações de juros ainda não estão disponíveis no banco. Execute a migração <b>supabase/migrations/20261130120000_interest_settings.sql</b> no SQL Editor do Supabase.</div>}</div><div className="setting-row"><div className="setting-icon"><FileText/></div><div><b>Regras financeiras</b><small>As taxas são registradas por operação. Confira os termos aplicáveis antes de utilizá-las.</small></div></div><button className="danger-button" onClick={()=>supabase?.auth.signOut()}><LogOut size={17}/> Encerrar sessão</button></section>}
   <footer>© 2026 NEXUS WORKS DIGITAL <span>Organização financeira simplificada.</span></footer></main>
   <button className="voice-fab" onClick={()=>setShowAssistant(true)} aria-label="Assistente de voz"><Mic size={22}/><span>Falar</span></button>
-  {showAssistant&&<Modal title="Assistente" onClose={()=>setShowAssistant(false)}><Assistant people={people} openLoans={activeLoans.filter(r=>balanceOf(r).outstanding>0).map(r=>({id:r.id,person_id:r.person_id,title:r.title,outstanding:balanceOf(r).outstanding}))} categories={CATEGORIES} today={today()} basePlan={settingsToPlan(settings)} money={money} ask={askAssistant} answer={voiceAnswer} onReport={voiceReport} onCreatePerson={createPerson} onCreateLoan={createLoan} onCreatePayment={createPayment} onCreateExpense={createExpense}/></Modal>}
+  {showAssistant&&<Modal title="Assessor NEXUS" onClose={()=>setShowAssistant(false)}><Assistant people={people} openLoans={activeLoans.filter(r=>balanceOf(r).outstanding>0).map(r=>({id:r.id,person_id:r.person_id,title:r.title,outstanding:balanceOf(r).outstanding}))} categories={CATEGORIES} today={today()} basePlan={settingsToPlan(settings)} money={money} ask={import.meta.env.VITE_ASSISTANT_AI==='on'?askAssistant:undefined} answer={voiceAnswer} onReport={voiceReport} onNavigate={t=>{setTab(t);setShowAssistant(false)}} onCreatePerson={createPerson} onCreateLoan={createLoan} onCreatePayment={createPayment} onCreateExpense={createExpense}/></Modal>}
   {detail&&(()=>{const b=balanceOf(detail);const t=loanTerms(detail);const lf=describeLateFee(loanLateFee(detail));const pays=payments.filter(p=>p.receivable_id===detail.id);const insts=usesCalc(detail)?installments.filter(i=>i.receivable_id===detail.id):[];const st=b.outstanding<=0?'paid':b.overdue>0?'late':b.paid>0?'partial':'open';return <Modal title={detail.title} onClose={()=>setDetailId(null)}><div className="detail-head"><b>{personNameOf(detail.person_id)}</b><span className={'status '+st}>{statusLabel(b)}{b.overdue>0&&b.daysLate?` há ${b.daysLate} dia(s)`:''}</span></div><div className="detail-grid"><div><span>Emprestado</span><b>{money(Number(detail.principal))}</b></div><div><span>Recebido</span><b className="positive">{money(b.paid)}</b></div>{(t.enabled||b.lateFee>0)&&<><div><span>Juros gerados</span><b>{money(b.interest)}</b></div><div><span>Atraso gerado</span><b className={b.lateFee>0?'late':''}>{money(b.lateFee)}</b></div></>}<div><span>Data do empréstimo</span><b>{dateBR(detail.start_date)}</b></div><div><span>Vencimento</span><b>{insts.length?insts.length+' parcelas':dateBR(detail.due_date)}</b></div><div className="full"><span>Falta receber</span><b className="big">{money(b.outstanding)}</b><small>{describeTerms(t,Number(detail.monthly_interest_rate))}{lf?' · '+lf:''}</small></div></div>
   {insts.length>0&&<><h4 className="detail-title">Parcelas</h4><div className="pay-list">{insts.map(i=><div key={i.id} className="pay-row"><div><b>{i.installment_number}ª · {money(Number(i.amount_due))}</b><small>vence {dateBR(i.due_date)}</small></div>{i.due_date<today()&&b.overdue>0?<span className="status late">Vencida</span>:null}</div>)}</div></>}
   <h4 className="detail-title">Recebimentos</h4>{pays.length===0?<Empty text="Nenhum recebimento lançado."/>:<div className="pay-list">{pays.map(p=><div key={p.id} className="pay-row"><div><b>{money(Number(p.amount))}</b><small>{dateBR(p.payment_date)}{p.notes?' · '+p.notes:''}</small></div><button className="icon-mini danger" aria-label="Excluir recebimento" onClick={()=>deletePayment(p)}><Trash2 size={14}/></button></div>)}</div>}

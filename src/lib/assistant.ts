@@ -31,8 +31,11 @@ export type VoicePayment = {
 }
 export type VoiceExpense = { descricao: string; valor: number; categoria: string; data?: string }
 export type VoicePerson = { nome: string; telefone?: string | null }
+export type QueryTipo =
+  | 'saldo_pessoa' | 'atrasados' | 'total_a_receber' | 'resumo_mes' | 'proximos_vencimentos'
+  | 'quem_deve' | 'maior_devedor' | 'pago_pessoa' | 'gastos_mes' | 'recebido_mes' | 'emprestado' | 'pessoas' | 'gastos_categoria'
 export type VoiceQuery = {
-  tipo: 'saldo_pessoa' | 'atrasados' | 'total_a_receber' | 'resumo_mes' | 'proximos_vencimentos'
+  tipo: QueryTipo
   pessoa_id?: string | null
   pessoa_nome?: string
   mes?: string | null
@@ -45,7 +48,18 @@ export type AssistantAction =
   | { action: 'cadastrar_pessoa'; input: VoicePerson }
   | { action: 'consultar'; input: VoiceQuery }
   | { action: 'abrir_relatorio'; input: { mes: string } }
-  | { action: 'nao_entendi'; input: { mensagem: string } }
+  | { action: 'nao_entendi'; input: { mensagem: string; sugestoes?: string[] } }
+  | { action: 'conversa'; input: { mensagem: string; sugestoes?: string[] } }
+  | { action: 'navegar'; input: { tela: Screen } }
+  | { action: 'perguntar'; input: { mensagem: string; pendente: Pending; sugestoes?: string[] } }
+
+export type Screen = 'overview' | 'people' | 'receivables' | 'expenses' | 'reports' | 'settings'
+/** Pedido incompleto guardado enquanto o assistente pergunta o que falta. */
+export type Pending =
+  | { action: 'registrar_emprestimo'; input: Partial<VoiceLoan>; falta: 'valor' | 'pessoa' }
+  | { action: 'registrar_recebimento'; input: Partial<VoicePayment>; falta: 'valor' | 'pessoa' }
+  | { action: 'registrar_despesa'; input: Partial<VoiceExpense>; falta: 'valor' | 'descricao' }
+  | { action: 'cadastrar_pessoa'; input: Partial<VoicePerson>; falta: 'pessoa' }
 
 export type LoanPlanLike = { terms: InterestTerms; installments: number | null; lateFee: LateFee }
 
