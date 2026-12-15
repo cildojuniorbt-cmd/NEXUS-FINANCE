@@ -14,13 +14,17 @@ type PersonLite = { id: string; full_name: string }
 type LoanLite = { id: string; person_id: string; title: string; outstanding: number }
 type LoanDraft = { personId: string; newName: string; title: string; amount: string; start: string; due: string; plan: LoanPlanLike }
 type PayDraft = { personId: string; loanId: string; amount: string; date: string; notes: string }
-type ExpenseDraft = { description: string; amount: string; category: string; date: string }
+type ExpenseDraft = { description: string; amount: string; category: string; date: string; business: string }
+type IncomeDraft = { description: string; amount: string; category: string; date: string; business: string }
+type BusinessDraft = { name: string; kind: string }
 type PersonDraft = { name: string; phone: string }
 type Draft =
   | { kind: 'loan'; d: LoanDraft }
   | { kind: 'payment'; d: PayDraft }
   | { kind: 'expense'; d: ExpenseDraft }
   | { kind: 'person'; d: PersonDraft }
+  | { kind: 'income'; d: IncomeDraft }
+  | { kind: 'business'; d: BusinessDraft }
   | { kind: 'answer'; text: string; go?: () => void; goLabel?: string; suggestions?: string[] }
   | { kind: 'message'; text: string; suggestions?: string[] }
   | { kind: 'done'; text: string; suggestions?: string[] }
@@ -29,6 +33,8 @@ export type AssistantProps = {
   people: PersonLite[]
   openLoans: LoanLite[]
   categories: string[]
+  incomeCategories: string[]
+  businesses: { id: string; name: string }[]
   today: string
   basePlan: LoanPlanLike
   money: (v: number) => string
@@ -40,7 +46,9 @@ export type AssistantProps = {
   onCreatePerson: (name: string, phone: string) => Promise<string | null>
   onCreateLoan: (p: { personId: string; title: string; amount: number; start: string; due: string; plan: LoanPlanLike }) => Promise<boolean>
   onCreatePayment: (loanId: string, amount: number, date: string, notes: string) => Promise<boolean>
-  onCreateExpense: (p: { description: string; amount: number; category: string; date: string }) => Promise<boolean>
+  onCreateExpense: (p: { description: string; amount: number; category: string; date: string; businessId?: string | null }) => Promise<boolean>
+  onCreateIncome: (p: { description: string; amount: number; category: string; date: string; businessId?: string | null }) => Promise<boolean>
+  onCreateBusiness: (name: string, kind: string) => Promise<string | null>
 }
 
 const RECENT_KEY = 'nexus-voice-recent'
@@ -55,6 +63,8 @@ function saveRecent(text: string) {
 }
 
 const EXAMPLES = [
+  'Recebi meu salário de 3.500',
+  'Quanto sobrou este mês?',
   'Emprestei 500 reais pro João, 5% ao mês',
   'A Maria me pagou 200 no Pix hoje',
   'Gastei 150 de gasolina',
@@ -151,7 +161,7 @@ export default function Assistant(props: AssistantProps) {
     lastText.current = text
     setPhase('thinking')
     setDraft(null)
-    let action = think(text, { today, people, openLoans }, pending)
+    let action = think(text, { today, people, openLoans, businesses: props.businesses }, pending)
     if (action.action === 'nao_entendi' && props.ask) {
       const context = {
         hoje: today,
@@ -199,10 +209,21 @@ export default function Assistant(props: AssistantProps) {
       case 'registrar_despesa': {
         const v = a.input
         const category = props.categories.includes(v.categoria) ? v.categoria : 'Geral'
-        setDraft({ kind: 'expense', d: { description: (v.descricao || '').trim(), amount: v.valor > 0 ? String(v.valor) : '', category, date: validDate(v.data, today) } })
+        setDraft({ kind: 'expense', d: { description: (v.descricao || '').trim(), amount: v.valor > 0 ? String(v.valor) : '', category, date: validDate(v.data, today), business: v.empresa_id && props.businesses.some(b => b.id === v.empresa_id) ? v.empresa_id : '' } })
         speak(`Confere: despesa de ${money(Number(v.valor) || 0)}, ${v.descricao}. Toque em confirmar.`)
         break
       }
+      case 'registrar_entrada': {
+        const v = a.input
+        const category = props.incomeCategories.includes(v.categoria) ? v.categoria : 'Outros'
+        setDraft({ kind: 'income', d: { description: (v.descricao || '').trim(), amount: v.valor > 0 ? String(v.valor) : '', category, date: validDate(v.data, today), business: v.empresa_id && props.businesses.some(b => b.id === v.empresa_id) ? v.empresa_id : '' } })
+        speak(`Confere: entrada de ${money(Number(v.valor) || 0)}, ${v.descricao}. Toque em confirmar.`)
+        break
+      }
+      case 'cadastrar_empresa':
+        setDraft({ kind: 'business', d: { name: (a.input.nome || '').trim(), kind: a.input.tipo || 'empresa' } })
+        speak(`Confere: cadastrar a empresa ${a.input.nome}.`)
+        break
       case 'cadastrar_pessoa':
         setDraft({ kind: 'person', d: { name: (a.input.nome || '').trim(), phone: (a.input.telefone || '').trim() } })
         speak(`Confere: cadastrar ${a.input.nome}.`)
@@ -252,7 +273,11 @@ export default function Assistant(props: AssistantProps) {
       } else if (draft.kind === 'payment') {
         ok = await props.onCreatePayment(draft.d.loanId, Number(draft.d.amount), draft.d.date || today, draft.d.notes)
       } else if (draft.kind === 'expense') {
-        ok = await props.onCreateExpense({ description: draft.d.description.trim(), amount: Number(draft.d.amount), category: draft.d.category, date: draft.d.date || today })
+        ok = await props.onCreateExpense({ description: draft.d.description.trim(), amount: Number(draft.d.amount), category: draft.d.category, date: draft.d.date || today, businessId: draft.d.business || null })
+      } else if (draft.kind === 'income') {
+        ok = await props.onCreateIncome({ description: draft.d.description.trim(), amount: Number(draft.d.amount), category: draft.d.category, date: draft.d.date || today, businessId: draft.d.business || null })
+      } else if (draft.kind === 'business') {
+        ok = !!(await props.onCreateBusiness(draft.d.name.trim(), draft.d.kind))
       } else if (draft.kind === 'person') {
         ok = !!(await props.onCreatePerson(draft.d.name.trim(), draft.d.phone.trim()))
       }
@@ -267,6 +292,8 @@ export default function Assistant(props: AssistantProps) {
     if (draft.kind === 'payment') { const l = openLoans.find(x => x.id === draft.d.loanId); return !!l && Number(draft.d.amount) > 0 && Number(draft.d.amount) <= l.outstanding + 0.004 && draft.d.date <= today }
     if (draft.kind === 'expense') return Number(draft.d.amount) > 0 && !!draft.d.description.trim()
     if (draft.kind === 'person') return !!draft.d.name.trim()
+    if (draft.kind === 'income') return Number(draft.d.amount) > 0 && !!draft.d.description.trim()
+    if (draft.kind === 'business') return !!draft.d.name.trim()
     return false
   })()
 
@@ -274,6 +301,9 @@ export default function Assistant(props: AssistantProps) {
   const setPay = (patch: Partial<PayDraft>) => draft?.kind === 'payment' && setDraft({ kind: 'payment', d: { ...draft.d, ...patch } })
   const setExp = (patch: Partial<ExpenseDraft>) => draft?.kind === 'expense' && setDraft({ kind: 'expense', d: { ...draft.d, ...patch } })
   const setPer = (patch: Partial<PersonDraft>) => draft?.kind === 'person' && setDraft({ kind: 'person', d: { ...draft.d, ...patch } })
+  const setInc = (patch: Partial<IncomeDraft>) => draft?.kind === 'income' && setDraft({ kind: 'income', d: { ...draft.d, ...patch } })
+  const setBiz = (patch: Partial<BusinessDraft>) => draft?.kind === 'business' && setDraft({ kind: 'business', d: { ...draft.d, ...patch } })
+  const bizSelect = (value: string, onChange: (v: string) => void, label: string) => props.businesses.length > 0 && <label>{label}<select value={value} onChange={e => onChange(e.target.value)}><option value="">Pessoal</option>{props.businesses.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
 
   return <div className="assistant">
     <div className="assistant-top">
@@ -348,6 +378,24 @@ export default function Assistant(props: AssistantProps) {
         <label>Data<input type="date" value={draft.d.date} onChange={e => setExp({ date: e.target.value })} /></label>
       </div>
       <label>Categoria<select value={draft.d.category} onChange={e => setExp({ category: e.target.value })}>{props.categories.map(c => <option key={c}>{c}</option>)}</select></label>
+      {bizSelect(draft.d.business, v => setExp({ business: v }), 'De quem é o gasto')}
+    </div>}
+
+    {draft?.kind === 'income' && <div className="voice-card form-stack income-card">
+      <div className="voice-card-title">Entrada de dinheiro</div>
+      <label>Descrição<input value={draft.d.description} onChange={e => setInc({ description: e.target.value })} /></label>
+      <div className="two-cols">
+        <label>Valor (R$)<input type="number" min="0.01" step="0.01" value={draft.d.amount} onChange={e => setInc({ amount: e.target.value })} /></label>
+        <label>Data<input type="date" value={draft.d.date} onChange={e => setInc({ date: e.target.value })} /></label>
+      </div>
+      <label>Tipo de entrada<select value={draft.d.category} onChange={e => setInc({ category: e.target.value })}>{props.incomeCategories.map(c => <option key={c}>{c}</option>)}</select></label>
+      {bizSelect(draft.d.business, v => setInc({ business: v }), 'De onde veio')}
+    </div>}
+
+    {draft?.kind === 'business' && <div className="voice-card form-stack">
+      <div className="voice-card-title">Nova empresa</div>
+      <label>Nome<input value={draft.d.name} onChange={e => setBiz({ name: e.target.value })} /></label>
+      <label>Tipo<select value={draft.d.kind} onChange={e => setBiz({ kind: e.target.value })}><option value="empresa">Empresa</option><option value="mei">MEI</option><option value="autonomo">Autônomo / freelancer</option><option value="outro">Outro</option></select></label>
     </div>}
 
     {draft?.kind === 'person' && <div className="voice-card form-stack">
@@ -361,7 +409,7 @@ export default function Assistant(props: AssistantProps) {
     {draft?.kind === 'done' && <div className="voice-answer success"><Check size={18} /><p>{draft.text}</p></div>}
     {draft && 'suggestions' in draft && draft.suggestions && draft.suggestions.length > 0 && <div className="voice-chips">{draft.suggestions.map(x => <button type="button" key={x} onClick={() => send(x)}>{x}</button>)}</div>}
 
-    {draft && ['loan', 'payment', 'expense', 'person'].includes(draft.kind) && <div className="voice-actions">
+    {draft && ['loan', 'payment', 'expense', 'person', 'income', 'business'].includes(draft.kind) && <div className="voice-actions">
       <button type="button" className="primary wide" disabled={!canConfirm} onClick={confirm}><Check size={16} /> {saving ? 'Salvando…' : 'Confirmar'}</button>
       <button type="button" className="secondary-button" onClick={() => { setDraft(null); setHeard(''); setPending(null); setPhase('idle') }}>Cancelar</button>
     </div>}

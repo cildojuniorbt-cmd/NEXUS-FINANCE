@@ -164,7 +164,7 @@ test('conversa e quando não entende sempre responde', () => {
   const x = go('qual a previsão do tempo')
   assert.equal(x.action, 'nao_entendi')
   assert.ok(x.input.sugestoes.length > 0)
-  assert.match(go('300 reais').input.mensagem, /empréstimo, um recebimento ou uma despesa/)
+  assert.match(go('300 reais').input.mensagem, /entrou, que saiu ou um empréstimo/)
 })
 
 test('pessoas: apelido, sem acento, erro de 1 letra', () => {
@@ -179,4 +179,57 @@ test('categorias e meses', () => {
   assert.equal(categoryOf('farmacia'), 'Saúde')
   assert.equal(findMonth('relatorio de janeiro', '2026-12-15'), '2026-01')
   assert.equal(findMonth('mes passado', '2026-01-10'), '2025-12')
+})
+
+// ---- Finanças: entradas, empresas, perguntas de ganho ----
+const fctx: BrainCtx = { ...ctx, businesses: [{ id: 'b1', name: 'Loja do Centro' }, { id: 'b2', name: 'Nexus Works' }] }
+const fgo = (t: string) => think(t, fctx) as any
+
+test('entradas: salário, venda da empresa, serviço, entrou na conta', () => {
+  const a = fgo('Recebi meu salário de 3.500 hoje')
+  assert.equal(a.action, 'registrar_entrada')
+  assert.deepEqual([a.input.descricao, a.input.valor, a.input.categoria, a.input.empresa_id], ['Salário', 3500, 'Salário', null])
+  const b = fgo('a loja faturou 5 mil ontem')
+  assert.deepEqual([b.action, b.input.valor, b.input.categoria, b.input.empresa_id, b.input.data], ['registrar_entrada', 5000, 'Vendas', 'b1', '2026-12-14'])
+  const c = fgo('ganhei 800 de um freela de design')
+  assert.equal(c.input.categoria, 'Serviços')
+  assert.equal(c.input.valor, 800)
+  assert.equal(fgo('entrou 1200 na conta da Nexus Works').input.empresa_id, 'b2')
+})
+
+test('recebi sem dizer de quê: pergunta se é entrada ou empréstimo', () => {
+  const a = fgo('recebi 500')
+  assert.equal(a.action, 'conversa')
+  assert.ok(a.input.sugestoes.includes('Recebi 500 de salário'))
+  assert.equal(fgo('Recebi 500 de salário').action, 'registrar_entrada')
+  // quem tem empréstimo aberto continua sendo recebimento
+  assert.equal(fgo('recebi 300 da Maria').action, 'registrar_recebimento')
+  assert.equal(fgo('o João me pagou 200').action, 'registrar_recebimento')
+})
+
+test('despesa da empresa', () => {
+  const a = fgo('paguei 300 de fornecedor da Loja do Centro')
+  assert.equal(a.action, 'registrar_despesa')
+  assert.equal(a.input.empresa_id, 'b1')
+  assert.equal(a.input.valor, 300)
+})
+
+test('cadastrar empresa', () => {
+  const a = fgo('cadastra minha empresa chamada Doce Sabor')
+  assert.deepEqual([a.action, a.input.nome, a.input.tipo], ['cadastrar_empresa', 'Doce Sabor', 'empresa'])
+  assert.equal(fgo('abri um MEI chamado Cildo Fretes').input.tipo, 'mei')
+  const b = fgo('cadastrar empresa')
+  assert.equal(b.action, 'perguntar')
+  assert.equal((think('Padaria Pão Quente', fctx, b.input.pendente) as any).input.nome, 'Padaria Pão Quente')
+})
+
+test('perguntas de finanças', () => {
+  assert.equal(fgo('quanto sobrou esse mês?').input.tipo, 'saldo_mes')
+  assert.equal(fgo('quanto eu ganhei em novembro?').input.tipo, 'ganhos_mes')
+  assert.equal(fgo('quanto eu ganhei em novembro?').input.mes, '2026-11')
+  const e = fgo('quanto a loja faturou esse mês?')
+  assert.deepEqual([e.input.tipo, e.input.empresa_id], ['empresa_resumo', 'b1'])
+  assert.equal(fgo('quanto a Nexus Works lucrou?').input.tipo, 'empresa_resumo')
+  assert.deepEqual(fgo('abre minhas entradas'), { action: 'navegar', input: { tela: 'incomes' } })
+  assert.deepEqual(fgo('mostra as empresas'), { action: 'navegar', input: { tela: 'businesses' } })
 })

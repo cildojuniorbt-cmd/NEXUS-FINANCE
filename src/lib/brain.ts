@@ -3,13 +3,14 @@
 // a mesma ação que a tela de confirmação do assistente já sabe mostrar.
 // Regras simples e previsíveis: números (em algarismos ou por extenso), datas relativas,
 // nomes das pessoas cadastradas (com apelido / sem acento / pequenos erros), sinônimos.
-import type { AssistantAction, LoanTipo, Pending, QueryTipo, Screen, VoiceExpense, VoiceLoan, VoicePayment } from './assistant'
+import type { AssistantAction, LoanTipo, Pending, QueryTipo, Screen, VoiceBusiness, VoiceExpense, VoiceIncome, VoiceLoan, VoicePayment } from './assistant'
 import type { LateFeeType } from './interest'
 
 export type BrainCtx = {
   today: string // AAAA-MM-DD
   people: { id: string; full_name: string }[]
   openLoans: { id: string; person_id: string; title: string; outstanding: number }[]
+  businesses?: { id: string; name: string }[]
 }
 
 // ---------------------------------------------------------------- texto
@@ -67,6 +68,7 @@ function numbers(t: string): Num[] {
   while ((m = re.exec(t))) {
     const after = t.slice(m.index + m[0].length, m.index + m[0].length + 32)
     const before = t.slice(Math.max(0, m.index - 12), m.index)
+    if (/^[a-wyz]/.test(after)) continue // "13o", "2a" (ordinais)
     let kind: Num['kind'] = 'plain'
     const pct = /^\s*(%|por ?cento|porcento)/.test(after)
     if (pct && /^\s*(%|por ?cento|porcento)\s*(de juros\s*)?(ao|por|a) dia/.test(after)) kind = 'perday_percent'
@@ -80,6 +82,8 @@ function numbers(t: string): Num[] {
   return out
 }
 const firstMoney = (ns: Num[]) => (ns.find(n => n.kind === 'money') || ns.find(n => n.kind === 'plain'))
+/** Valor principal: o marcado como dinheiro ("450 reais", "R$ 450") vale mais que um número solto. */
+const mainAmount = (ns: Num[]) => (ns.find(n => n.kind === 'money') || ns[0])?.value || 0
 
 // ---------------------------------------------------------------- datas
 const MONTHS = ['janeiro', 'fevereiro', 'marco', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro']
@@ -267,6 +271,36 @@ const CATEGORY_WORDS: [string, RegExp][] = [
 ]
 export const categoryOf = (t: string) => (CATEGORY_WORDS.find(([, re]) => re.test(t)) || ['Outros'])[0]
 
+const INCOME_CATEGORY_WORDS: [string, RegExp][] = [
+  ['Salário', /\b(salario|holerite|contracheque|pro ?labore|13o|decimo terceiro|ferias|plr|bonus|adiantamento salarial|vale)\b/],
+  ['Comissão', /\b(comissao|comissoes)\b/],
+  ['Vendas', /\b(venda|vendas|vendi|vendemos|vendeu|faturei|faturou|faturamos|faturamento|nota fiscal|loja|produto|produtos|mercadoria)\b/],
+  ['Serviços', /\b(servico|servicos|cliente|clientes|freela|freelance|bico|trabalho|obra|conserto|diaria|job|projeto|consultoria|corrida|corridas|frete)\b/],
+  ['Aluguel', /\b(aluguel|alugueis|aluguei)\b/],
+  ['Investimentos', /\b(rendimento|rendimentos|rendeu|dividendo|dividendos|investimento|investimentos|poupanca|cdb|tesouro|acoes)\b/],
+  ['Reembolso', /\b(reembolso|estorno|ressarcimento)\b/],
+]
+export const incomeCategoryOf = (t: string) => (INCOME_CATEGORY_WORDS.find(([, re]) => re.test(t)) || ['Outros'])[0]
+const STRONG_INCOME = /\b(salario|holerite|contracheque|pro ?labore|13o|decimo terceiro|ferias|plr|bonus|comissao|comissoes|venda|vendas|vendi|vendemos|vendeu|faturei|faturou|faturamos|faturamento|servico|servicos|cliente|clientes|freela|freelance|bico|aluguel|rendimento|rendeu|dividendos?|reembolso|estorno|ganhei|lucrei|lucro|entrou na conta|caiu na conta|caiu o|caiu meu|frete|diaria|corridas?)\b/
+const INCOME_VERB = /\b(recebi|ganhei|entrou|caiu|faturei|faturou|faturamos|vendi|vendeu|vendemos|lucrei|rendeu|me pagaram|pagaram|recebemos)\b/
+
+const GENERIC_BIZ = new Set(['empresa', 'loja', 'negocio', 'firma', 'mei', 'servicos', 'comercio', 'de', 'da', 'do', 'e'])
+/** Empresa cadastrada citada no texto (nome completo ou uma palavra própria do nome). */
+export function matchBusiness<B extends { id: string; name: string }>(t: string, list: B[] = []): B | null {
+  const words = t.split(/[^a-z0-9]+/).filter(Boolean)
+  for (const b of list) { const n = norm(b.name); if (n.length > 2 && t.includes(n)) return b }
+  const hits = list.filter(b => norm(b.name).split(' ').some(w => w.length > 2 && !GENERIC_BIZ.has(w) && words.includes(w)))
+  if (hits.length === 1) return hits[0]
+  // "a loja", "minha empresa" quando só existe uma com essa palavra / só uma empresa
+  const generic = words.find(w => ['loja', 'empresa', 'firma', 'negocio', 'mei'].includes(w))
+  if (generic) {
+    const g = list.filter(b => norm(b.name).split(' ').includes(generic))
+    if (g.length === 1) return g[0]
+    if (list.length === 1 && /\b(minha|a|da|na|pra|para a)\s+(empresa|firma|loja|negocio)\b/.test(t)) return list[0]
+  }
+  return null
+}
+
 // ---------------------------------------------------------------- intenções
 const RE = {
   cancel: /^(cancela|cancelar|esquece|deixa (pra la|quieto)|nao|para|parar|desisto|nada)\b/,
@@ -278,22 +312,26 @@ const RE = {
   owes: /\b(me deve|ta me devendo|esta me devendo|ficou me devendo|ficou devendo)\b/,
   borrowed: /\b(peguei emprestado|me emprestou|pedi emprestado|estou devendo|to devendo|eu devo)\b/,
   payment: /\b(me pagou|pagou|me devolveu|devolveu|quitou|acertou|me deu|depositou|transferiu|mandou|fez (um )?pix|recebi|recebimento|abateu|liquidou|zerou)\b/,
-  expense: /\b(gastei|gasto|paguei|comprei|despesa|despesas de|conta de|saiu|torrei)\b/,
+  expense: /\b(gastei|gasto|gastou|gastamos|paguei|comprei|comprou|compramos|despesa|despesas de|conta de|saiu|torrei)\b/,
+  company: /\b(cadastr\w*|adicion\w*|nova|novo|criar?|crie|abri|abrir|registr\w*)\s+(a |uma |minha |meu |o |um )?(empresa|firma|negocio|mei|cnpj)\b|\bminha (empresa|firma|loja) (se chama|chama|e a)\b|\b(cadastr\w*|adicion\w*|nova)\s+(a |uma |minha )?loja\b/,
   person: /\b(cadastr(a|ar|e)|adicion(a|ar|e)|novo contato|nova pessoa|salva o contato|salvar contato|inclui|incluir)\b/,
   question: /^(quanto|quantos|quantas|quem|qual|quais|como|cade|me (mostra|diz|fala|da|de|passa)|mostra|tem alguem|alguem|ver|resumo|listar|lista|sabe)\b|\b(quanto|quantos|quem|resumo|balanco)\b/,
-  nav: /\b(quero ver|ver|lista|listar|mostra|mostrar)\s+(as |os |a |o |minhas |meus )?(pessoas|contatos|clientes|emprestimos|valores|configurac)|\b(abr(e|ir|a)|vai (pra|para)|ir (pra|para)|mostra(r)? (a )?(tela|aba|pagina)|tela de|aba de|pagina de|me leva)\b/,
+  nav: /\b(quero ver|ver|lista|listar|mostra|mostrar)\s+(as |os |a |o |minhas |meus )?(pessoas|contatos|clientes|emprestimos|valores|configurac|financas|entradas|saidas|empresas|despesas|gastos)|\b(abr(e|ir|a)|vai (pra|para)|ir (pra|para)|mostra(r)? (a )?(tela|aba|pagina)|tela de|aba de|pagina de|me leva)\b/,
   report: /\b(relatorio|relatorios|extrato|planilha)\b/,
 }
 const SCREENS: [Screen, RegExp][] = [
   ['people', /\b(pessoas|contatos|clientes)\b/],
   ['receivables', /\b(valores|emprestimos|emprestados|a receber)\b/],
-  ['expenses', /\b(despesas|gastos)\b/],
+  ['incomes', /\b(entradas|ganhos|receitas)\b/],
+  ['businesses', /\b(empresas|negocios)\b/],
+  ['expenses', /\b(despesas|gastos|saidas)\b/],
+  ['finance', /\b(financas|financeiro|meu dinheiro)\b/],
   ['reports', /\b(relatorios?|extrato)\b/],
   ['settings', /\b(configurac\w*|ajustes|preferencias)\b/],
   ['overview', /\b(inicio|visao geral|painel|home|tela inicial)\b/],
 ]
-const SUGGEST = ['Emprestei 500 pro João, 5% ao mês', 'A Maria me pagou 200 no Pix', 'Gastei 150 de gasolina', 'Quanto o João me deve?', 'Quem está atrasado?', 'Quanto gastei este mês?']
-const HELP = 'Sou o assessor do NEXUS. Posso registrar empréstimos (e cadastrar a pessoa se for nova), recebimentos, despesas e contatos, e responder quanto alguém deve, quem está atrasado, quanto você tem a receber, quanto gastou ou recebeu no mês, além de abrir relatórios e telas. É só falar do seu jeito.'
+const SUGGEST = ['Recebi meu salário de 3.500', 'Gastei 150 de gasolina', 'Quanto sobrou este mês?', 'Emprestei 500 pro João, 5% ao mês', 'A Maria me pagou 200 no Pix', 'Quem está atrasado?']
+const HELP = 'Sou o assessor do NEXUS. Posso anotar o que entra (salário, vendas, serviços) e o que sai, cadastrar suas empresas, registrar empréstimos (e cadastrar a pessoa se for nova) e recebimentos, e responder quanto sobrou no mês, quanto cada empresa faturou e lucrou, quanto alguém deve, quem está atrasado, quanto você tem a receber, quanto gastou ou recebeu no mês, além de abrir relatórios e telas. É só falar do seu jeito.'
 
 function queryOf(t: string): QueryTipo | null {
   if (/\batrasad|\bem atraso|\bvencid/.test(t)) return 'atrasados'
@@ -303,10 +341,13 @@ function queryOf(t: string): QueryTipo | null {
   if (/\b(categorias?\b|com o que (eu )?(mais )?gast|onde (eu )?(mais )?gast|no que (eu )?(mais )?gast)/.test(t)) return 'gastos_categoria'
   if (/\bquant\w* (eu )?(ja )?(gastei|gasto|saiu)|\b(meus )?gastos\b|\bminhas despesas\b|\btotal de despesas\b/.test(t)) return 'gastos_mes'
   if (/\bquant\w* (eu )?(ja )?emprestei\b|\btotal emprestado\b/.test(t)) return 'emprestado'
+  if (/\b(quanto|quantos)\b.*\b(sobrou|sobra|lucrei|lucro|saldo)\b|\b(sobrou|saldo do mes|meu saldo|no positivo|no negativo|quanto lucrei)\b/.test(t)) return 'saldo_mes'
+  if (/\b(de onde (vem|veio)|tipo de entrada|maior entrada|fonte de renda|fontes de renda)\b/.test(t)) return 'ganhos_categoria'
+  if (/\bquant\w* (eu )?(ja )?(ganhei|ganho|faturei|entrou)\b|\b(meus ganhos|minhas entradas|minha renda|total de entradas)\b/.test(t)) return 'ganhos_mes'
   if (/\bquant\w* (eu )?(ja )?recebi\b|\b(recebimentos|total recebido)\b/.test(t)) return 'recebido_mes'
   if (/\b(a receber|pra receber|para receber|vou receber|tenho na rua|me devem|total que me devem)\b/.test(t)) return 'total_a_receber'
   if (/\b(quantas pessoas|quantos contatos|meus contatos|minhas pessoas)\b/.test(t)) return 'pessoas'
-  if (/\b(resumo|balanco|como (estao|esta|ta|tao) (as )?(minhas )?financas|como (eu )?estou|saldo do mes|fechamento)\b/.test(t)) return 'resumo_mes'
+  if (/\b(resumo|balanco|como (estao|esta|ta|tao) (as )?(minhas )?financas|como (eu )?estou|fechamento)\b/.test(t)) return 'resumo_mes'
   return null
 }
 
@@ -317,7 +358,7 @@ function buildLoan(t: string, original: string, ctx: BrainCtx): VoiceLoan & { _n
   const dates = findDates(t, ctx.today, isDueAt)
   const inDate = (n: Num) => dates.some(d => n.index >= d.index && n.index < d.end)
   const money = ns.filter(n => !inDate(n) && (n.kind === 'money' || n.kind === 'plain'))
-  const valor = money[0]?.value || 0
+  const valor = mainAmount(money)
   const pct = ns.find(n => n.kind === 'percent')
   const parcelas = ns.find(n => n.kind === 'parcelas' && !inDate(n))?.value || null
   // "vai devolver 1200" depois do valor emprestado = valor fixo a mais
@@ -385,7 +426,7 @@ function buildPayment(t: string, original: string, ctx: BrainCtx): VoicePayment 
     pessoa_id: person?.id || null,
     pessoa_nome: nome,
     registro_id: registro,
-    valor: money[0]?.value || null,
+    valor: mainAmount(money) || null,
     quitou_tudo: quitou,
     data: dates[0]?.iso || ctx.today,
     observacao: meio ? ({ pix: 'Pix', dinheiro: 'Dinheiro', especie: 'Dinheiro', transferencia: 'Transferência', ted: 'Transferência', doc: 'Transferência', cartao: 'Cartão', boleto: 'Boleto', deposito: 'Depósito' } as Record<string, string>)[meio[1]] : null,
@@ -401,12 +442,45 @@ function buildExpense(t: string, original: string, ctx: BrainCtx): VoiceExpense 
   let rest = t
   for (const d of [...dates].reverse()) rest = rest.slice(0, d.index) + ' ' + rest.slice(d.end)
   rest = rest.replace(/\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d+)?/g, ' ')
-    .replace(/\b(gastei|gasto|paguei|comprei|despesa|despesas|saiu|torrei|nova|novo|registrar|registra|anota|anote)\b/g, ' ')
+    .replace(/\b(gastei|gasto|gastou|gastamos|paguei|comprei|comprou|compramos|despesa|despesas|saiu|torrei|nova|novo|registrar|registra|anota|anote|minha|meu|empresa)\b/g, ' ')
   // mantém "conta de luz", "plano de saúde"
   const keep = /\b(conta de [a-z]+|plano de saude|troca de oleo|material de construcao|lava jato)\b/.exec(rest)
   let desc = keep ? keep[1] : rest.replace(EXPENSE_FILLER, ' ').replace(/[,.]/g, ' ').replace(/\s+/g, ' ').trim()
   if (keep) { const extra = rest.replace(keep[1], ' ').replace(EXPENSE_FILLER, ' ').replace(/[,.]/g, ' ').replace(/\s+/g, ' ').trim(); if (extra && extra.split(' ').length <= 2) desc = `${keep[1]} ${extra}` }
-  return { descricao: cap(restoreWords(desc.split(' ').slice(0, 6).join(' '), original)), valor: money[0]?.value || 0, categoria: categoryOf(t), data: dates[0]?.iso || ctx.today }
+  const biz = matchBusiness(t, ctx.businesses)
+  if (biz) desc = desc.replace(new RegExp(norm(biz.name).split(' ').filter(w => w.length > 2).map(w => `\\b${w}\\b`).join('|') || '$^', 'g'), ' ').replace(/\b(empresa|da|do|de)\s*$/, '').replace(/\s+/g, ' ').trim() || desc
+  return { descricao: cap(restoreWords(desc.split(' ').slice(0, 6).join(' '), original)), valor: mainAmount(money), categoria: categoryOf(t), data: dates[0]?.iso || ctx.today, empresa_id: biz?.id || null }
+}
+
+function buildIncome(t: string, original: string, ctx: BrainCtx): VoiceIncome {
+  const ns = numbers(t)
+  const dates = findDates(t, ctx.today, () => 'past')
+  const inDate = (n: Num) => dates.some(d => n.index >= d.index && n.index < d.end)
+  const money = ns.filter(n => !inDate(n) && (n.kind === 'money' || n.kind === 'plain'))
+  const biz = matchBusiness(t, ctx.businesses)
+  const categoria = incomeCategoryOf(t)
+  let rest = t
+  for (const d of [...dates].reverse()) rest = rest.slice(0, d.index) + ' ' + rest.slice(d.end)
+  rest = rest.replace(/\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d+)?/g, ' ')
+    .replace(/\b(recebi|recebemos|ganhei|entrou|caiu|faturei|faturou|faturamos|lucrei|rendeu|me pagaram|pagaram|na conta|meu|minha|nossa|nosso|registra|registrar|anota|anote|entrada|uma|um|ai)\b/g, ' ')
+  if (biz) rest = rest.replace(new RegExp(norm(biz.name).split(' ').map(w => `\\b${w}\\b`).join('|'), 'g'), ' ')
+  let desc = rest.replace(EXPENSE_FILLER, ' ').replace(/[,.]/g, ' ').replace(/\s+/g, ' ').trim()
+  rest = rest.replace(/\b(fiz|fez|uma|venda|vendas|vendi|vendeu|vendemos|por)\b/g, ' ')
+  desc = rest.replace(EXPENSE_FILLER, ' ').replace(/[,.]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (/\bvend(i|eu|emos|a|as)\b/.test(t)) desc = desc ? `Venda de ${desc}` : 'Venda'
+  if (categoria === 'Salário') desc = /\b(13o|decimo terceiro)\b/.test(t) ? '13º salário' : /\bferias\b/.test(t) ? 'Férias' : /\bplr\b/.test(t) ? 'PLR' : /\bbonus\b/.test(t) ? 'Bônus' : 'Salário'
+  if (!desc || desc.split(' ').length > 6) desc = categoria === 'Outros' ? 'Entrada' : categoria
+  return { descricao: cap(restoreWords(desc, original)), valor: mainAmount(money), categoria, data: dates[0]?.iso || ctx.today, empresa_id: biz?.id || null, empresa_nome: biz?.name || null }
+}
+
+function buildBusiness(t: string, original: string): VoiceBusiness {
+  const tipo: VoiceBusiness['tipo'] = /\bmei\b/.test(t) ? 'mei' : /\b(freela|freelance|autonomo|por conta|bico)\b/.test(t) ? 'autonomo' : 'empresa'
+  const m = /\b(?:empresa|firma|negocio|mei|cnpj)\s+(?:chamada |que se chama |se chama |de nome |com o nome |com nome |nome )?([a-z0-9]+(?:\s+[a-z0-9]+){0,4})/.exec(t)
+    || /\b(?:se chama|chamada)\s+([a-z0-9]+(?:\s+[a-z0-9]+){0,4})/.exec(t)
+    || /\b(loja\s+[a-z0-9]+(?:\s+[a-z0-9]+){0,3})/.exec(t)
+  const words: string[] = []
+  for (const w of (m ? m[1].split(' ') : [])) { if (words.length && /^(com|e|que|tipo|no|na|cnpj|mei|ai|anota)$/.test(w)) break; if (!words.length && /^(a|o|minha|meu|nova|novo|uma|um)$/.test(w)) continue; words.push(w) }
+  return { nome: restoreCase(words.join(' '), original), tipo }
 }
 
 function askFor(p: Pending): AssistantAction {
@@ -418,6 +492,8 @@ function askFor(p: Pending): AssistantAction {
     'registrar_despesa:valor': 'Qual foi o valor da despesa?',
     'registrar_despesa:descricao': 'Com o que foi esse gasto?',
     'cadastrar_pessoa:pessoa': 'Qual é o nome da pessoa?',
+    'registrar_entrada:valor': 'Qual foi o valor que entrou?',
+    'cadastrar_empresa:nome': 'Qual é o nome da empresa?',
   }
   return { action: 'perguntar', input: { mensagem: q[`${p.action}:${p.falta}`] || 'Pode me dar mais detalhes?', pendente: p } }
 }
@@ -437,6 +513,8 @@ function complete(a: AssistantAction): AssistantAction {
     if (!a.input.descricao) return askFor({ action: a.action, input: a.input, falta: 'descricao' })
   }
   if (a.action === 'cadastrar_pessoa' && !a.input.nome) return askFor({ action: a.action, input: a.input, falta: 'pessoa' })
+  if (a.action === 'registrar_entrada' && !(a.input.valor > 0)) return askFor({ action: a.action, input: a.input, falta: 'valor' })
+  if (a.action === 'cadastrar_empresa' && !a.input.nome) return askFor({ action: a.action, input: a.input, falta: 'nome' })
   return a
 }
 
@@ -449,6 +527,7 @@ function continuePending(p: Pending, t: string, original: string, ctx: BrainCtx)
     if (p.action === 'registrar_emprestimo') return complete({ action: p.action, input: { ...(p.input as VoiceLoan), valor: n.value } })
     if (p.action === 'registrar_recebimento') return complete({ action: p.action, input: { ...(p.input as VoicePayment), valor: n.value } })
     if (p.action === 'registrar_despesa') return complete({ action: p.action, input: { ...(p.input as VoiceExpense), valor: n.value } })
+    if (p.action === 'registrar_entrada') return complete({ action: p.action, input: { ...(p.input as VoiceIncome), valor: n.value } })
   }
   if (p.falta === 'pessoa') {
     const person = matchPerson(t, ctx.people)
@@ -461,6 +540,10 @@ function continuePending(p: Pending, t: string, original: string, ctx: BrainCtx)
       const own = person ? ctx.openLoans.filter(l => l.person_id === person.id) : []
       return complete({ action: p.action, input: { ...(p.input as VoicePayment), pessoa_id: person?.id || null, pessoa_nome: nome, registro_id: own.length === 1 ? own[0].id : null } })
     }
+  }
+  if (p.falta === 'nome' && p.action === 'cadastrar_empresa') {
+    const nome = restoreCase(t.replace(/^(e |o nome e |se chama |chama |chamada |a |o )+/, '').replace(/[^a-z0-9 ]/g, '').trim().split(' ').slice(0, 5).join(' '), original)
+    return nome ? complete({ action: p.action, input: { nome, tipo: p.input.tipo || 'empresa' } }) : null
   }
   if (p.falta === 'descricao' && p.action === 'registrar_despesa') {
     const desc = t.replace(EXPENSE_FILLER, ' ').replace(/\s+/g, ' ').trim()
@@ -497,6 +580,8 @@ export function think(text: string, ctx: BrainCtx, pending?: Pending | null): As
   // Perguntas
   const isQuestion = RE.question.test(t) || /\?$/.test(original)
   if (isQuestion) {
+    const biz = matchBusiness(t, ctx.businesses)
+    if (biz && /\b(fatur\w*|lucr\w*|vend\w*|gast\w*|custo\w*|resultado|ganh\w*|entrou|como (esta|vai|ta)|deu)\b/.test(t)) return { action: 'consultar', input: { tipo: 'empresa_resumo', empresa_id: biz.id, empresa_nome: biz.name, mes: findMonth(t, ctx.today) } }
     const person = matchPerson(t, ctx.people)
     if (person && /\b(deve|devendo|falta|pendente|saldo|divida|esta devendo|tem pra pagar)\b/.test(t)) return { action: 'consultar', input: { tipo: 'saldo_pessoa', pessoa_id: person.id, pessoa_nome: person.full_name } }
     if (person && /\b(pagou|devolveu|recebi|ja me deu|me deu)\b/.test(t)) return { action: 'consultar', input: { tipo: 'pago_pessoa', pessoa_id: person.id, pessoa_nome: person.full_name, mes: findMonth(t, ctx.today) } }
@@ -510,6 +595,7 @@ export function think(text: string, ctx: BrainCtx, pending?: Pending | null): As
   }
 
   // Ações
+  if (RE.company.test(t)) return complete({ action: 'cadastrar_empresa', input: buildBusiness(t, original) })
   if (RE.person.test(t) && !RE.loan.test(t)) {
     const phone = /(\(?\d{2}\)?\s*9?\d{4}[-\s]?\d{4})/.exec(original)
     const nameText = t.replace(/(\(?\d{2}\)?\s*9?\d{4}[-\s]?\d{4})/, ' ')
@@ -520,7 +606,23 @@ export function think(text: string, ctx: BrainCtx, pending?: Pending | null): As
     const nome = restoreCase(words.join(' '), original)
     return complete({ action: 'cadastrar_pessoa', input: { nome, telefone: phone ? phone[1] : null } })
   }
-  if ((RE.loan.test(t) || RE.owes.test(t)) && !/\b(me emprestou)\b/.test(t)) return complete({ action: 'registrar_emprestimo', input: buildLoan(t, original, ctx) })
+  const isLoanText = (RE.loan.test(t) || RE.owes.test(t)) && !/\b(me emprestou)\b/.test(t)
+  if (!isLoanText && !/\b(paguei|gastei|comprei)\b/.test(t)) {
+    const person = matchPerson(t, ctx.people)
+    const personHasLoan = !!person && ctx.openLoans.some(l => l.person_id === person.id)
+    const biz = matchBusiness(t, ctx.businesses)
+    const strong = STRONG_INCOME.test(t)
+    const mentionsLoan = /\bemprestimo\b/.test(t)
+    if (!mentionsLoan && (strong || (biz && INCOME_VERB.test(t))) && !(personHasLoan && /\b(pagou|devolveu|quitou|acertou|depositou)\b/.test(t) && !/\b(salario|venda|vendi|servico|comissao|cliente|freela)\b/.test(t)))
+      return complete({ action: 'registrar_entrada', input: buildIncome(t, original, ctx) })
+    // "recebi 500" sem dizer de quê nem de quem tem empréstimo: pergunta.
+    if (!mentionsLoan && /\b(recebi|entrou|caiu|recebemos)\b/.test(t) && !personHasLoan && !/\b(quitou|pagou tudo)\b/.test(t)) {
+      const n = firstMoney(numbers(t))
+      const v = n ? String(n.value) : ''
+      return { action: 'conversa', input: { mensagem: `Esse dinheiro${n ? ` de ${n.value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}` : ''} foi uma entrada (salário, venda, serviço…) ou o pagamento de um empréstimo?`, sugestoes: [`Recebi ${v} de salário`.replace('  ', ' '), `Recebi ${v} de uma venda`.replace('  ', ' '), `Recebi ${v} de serviço`.replace('  ', ' '), `${original.replace(/[.!?]+$/, '')} de empréstimo`] } }
+    }
+  }
+  if (isLoanText) return complete({ action: 'registrar_emprestimo', input: buildLoan(t, original, ctx) })
   if (RE.payment.test(t) && !/\b(eu paguei|paguei)\b/.test(t)) return complete({ action: 'registrar_recebimento', input: buildPayment(t, original, ctx) })
   if (RE.expense.test(t)) return complete({ action: 'registrar_despesa', input: buildExpense(t, original, ctx) })
 
@@ -537,6 +639,6 @@ export function think(text: string, ctx: BrainCtx, pending?: Pending | null): As
     const nome = restoreCase(t, original)
     return { action: 'conversa', input: { mensagem: `Não achei ${nome} nas suas pessoas. Quer cadastrar?`, sugestoes: [`Cadastrar ${nome}`, `Emprestei 100 pro ${nome}`] } }
   }
-  if (n) return { action: 'nao_entendi', input: { mensagem: `${n.value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} de quê? Foi um empréstimo, um recebimento ou uma despesa?`, sugestoes: [`Emprestei ${n.value}`, `Recebi ${n.value}`, `Gastei ${n.value}`] } }
+  if (n) return { action: 'nao_entendi', input: { mensagem: `${n.value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} de quê? Foi dinheiro que entrou, que saiu ou um empréstimo?`, sugestoes: [`Ganhei ${n.value}`, `Gastei ${n.value}`, `Emprestei ${n.value}`] } }
   return { action: 'nao_entendi', input: { mensagem: 'Ainda não sei fazer isso. Você pode me pedir, por exemplo:', sugestoes: SUGGEST } }
 }
