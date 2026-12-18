@@ -158,3 +158,24 @@ test('parcelas: divide centavos e coloca a diferença na última', () => {
   assert.deepEqual(s.map(x => x.amount_due), [333.33, 333.33, 333.34])
   assert.deepEqual(s.map(x => x.due_date), ['2026-01-31', '2026-02-28', '2026-03-31'])
 })
+
+test('sem juros com vencimento passado fica atrasado, sem mudar o saldo', () => {
+  const b = computeBalance(1000, T({ enabled: false }), [pay(200, '2026-01-20')], '2026-01-01', '2026-02-11', { dueDate: '2026-02-01' })
+  assert.equal(b.outstanding, 800)
+  assert.equal(b.interest, 0)
+  assert.equal(b.overdue, 800)
+  assert.equal(b.daysLate, 10)
+})
+
+test('sem juros e parcelado: só a parcela vencida conta como atraso', () => {
+  const schedule = buildInstallments(900, 3, '2026-02-01')
+  const b = computeBalance(900, T({ enabled: false }), [], '2026-01-01', '2026-02-10', { schedule })
+  assert.equal(b.outstanding, 900)
+  assert.equal(b.overdue, 300)
+})
+
+test('sem juros, vencimento no futuro: não está atrasado', () => {
+  const b = computeBalance(1000, T({ enabled: false }), [], '2026-01-01', '2026-01-20', { dueDate: '2026-02-01' })
+  assert.equal(b.overdue, 0)
+  assert.equal(b.outstanding, 1000)
+})
