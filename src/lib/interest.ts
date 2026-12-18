@@ -147,6 +147,14 @@ export function fullMonthsBetween(startIso: string, endIso: string) {
   return Math.max(0, n)
 }
 
+// Primeiro aniversário mensal da data de início que cai em fromIso ou depois (próximo vencimento dos juros).
+export function nextMonthlyAfter(startIso: string, fromIso: string) {
+  const from = dayNumber(fromIso)
+  let n = Math.max(1, fullMonthsBetween(startIso, fromIso))
+  while (anniversary(startIso, n) < from) n++
+  return isoFromDay(anniversary(startIso, n))
+}
+
 export function termsActive(t: InterestTerms) {
   return t.enabled && Number(t.rate) > 0
 }

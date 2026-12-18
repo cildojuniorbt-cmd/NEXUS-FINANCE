@@ -1,22 +1,32 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { supabase, isSupabaseConfigured } from './lib/supabase'
-import { BASE_LABEL, DEFAULT_SETTINGS, addMonthsIso, buildInstallments, LATE_TYPE_LABEL, MODE_LABEL, NO_LATE_FEE, PERIOD_LABEL, PLAN_PLAIN, applyPlan, computeBalance, describeLateFee, describeTerms, interestPreview, planOf } from './lib/interest'
+import { BASE_LABEL, DEFAULT_SETTINGS, addMonthsIso, buildInstallments, nextMonthlyAfter, LATE_TYPE_LABEL, MODE_LABEL, NO_LATE_FEE, PERIOD_LABEL, PLAN_PLAIN, applyPlan, computeBalance, describeLateFee, describeTerms, interestPreview, planOf } from './lib/interest'
 import { addDaysIso, lastMonths, statusFrom, toCSV, todayLocal } from './lib/reports'
+import Assistant from './Assistant'
+import Finance from './Finance'
+import type { FinanceView } from './Finance'
+import { Empty, Modal } from './ui'
+import { INCOME_CATEGORIES, totals as financeTotals } from './lib/finance'
+import type { Business, Income } from './lib/finance'
+import { saveBusiness, saveIncome } from './lib/financeApi'
+import { resolvePerson } from './lib/assistant'
+import type { AssistantAction, VoiceQuery } from './lib/assistant'
 import type { InterestBase, InterestMode, InterestPeriod, InterestTerms, LateFee, LateFeeType, LateMode, LoanBalance, PlanKind, UserSettings } from './lib/interest'
-import { Activity, ArrowDownLeft, BadgePercent, ArrowUpRight, Bell, CalendarDays, Check, ChevronRight, CircleDollarSign, Clock, CreditCard, Download, FileText, LayoutDashboard, LogOut, Pencil, Plus, Search, Settings, Trash2, TrendingUp, Users, Wallet, X } from 'lucide-react'
+import { Activity, ArrowDownLeft, BadgePercent, ArrowUpRight, Bell, CalendarDays, Check, ChevronRight, CircleDollarSign, Clock, CreditCard, Download, FileText, LayoutDashboard, LogOut, Mic, Pencil, PiggyBank, Plus, Search, Settings, Trash2, TrendingUp, Users, Wallet, X } from 'lucide-react'
 
 type Person = { id:string; full_name:string; phone?:string|null }
 type Receivable = { id:string; person_id:string; title:string; principal:number; monthly_interest_rate:number; due_date?:string|null; status:string; start_date?:string|null; interest_enabled?:boolean|null; interest_mode?:InterestMode|null; interest_period?:InterestPeriod|null; interest_base?:InterestBase|null; calc_version?:number|null; late_interest_mode?:LateMode|null; late_interest_rate?:number|null; late_fee_fixed_daily?:number|null; late_grace_days?:number|null }
 type Installment = { id:string; receivable_id:string; installment_number:number; amount_due:number; due_date:string; status:string }
 type Payment = { id:string; receivable_id:string; amount:number; payment_date:string; notes?:string|null }
-type Expense = { id:string; description:string; amount:number; category?:string|null; expense_date:string }
+type Expense = { id:string; description:string; amount:number; category?:string|null; expense_date:string; business_id?:string|null }
 type Tab = 'overview'|'people'|'receivables'|'expenses'|'reports'|'settings'
 type LoanEdit = { id:string; person_id:string; title:string; due_date:string; hasInstallments:boolean }
 const money = (v:number) => new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(v || 0)
 const dateBR = (v?:string|null) => v ? new Date(v.slice(0,10)+'T12:00:00').toLocaleDateString('pt-BR') : 'Sem data'
 const today = () => todayLocal()
-const monthLabel = (ym:string) => new Date(ym+'-15T12:00:00').toLocaleDateString('pt-BR',{month:'long',year:'numeric'})
+const monthLabel = (ym:string) => {const t=new Date(ym+'-15T12:00:00').toLocaleDateString('pt-BR',{month:'long',year:'numeric'});return t.charAt(0).toUpperCase()+t.slice(1)}
+const plural = (n:number,one:string,many:string) => `${n} ${n===1?one:many}`
 const CATEGORIES = ['Geral','Moradia','Alimentação','Transporte','Saúde','Contas','Lazer','Outros']
 const csvDownload = (text:string, filename:string) => {const url=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000)}
 // Termos de juros gravados no próprio empréstimo. Registros antigos (sem interest_enabled) ficam sem juros calculados.
@@ -42,6 +52,12 @@ export default function App(){
   const [receivables,setReceivables]=useState<Receivable[]>([])
   const [payments,setPayments]=useState<Payment[]>([])
   const [expenses,setExpenses]=useState<Expense[]>([])
+  const [incomes,setIncomes]=useState<Income[]>([])
+  const [businesses,setBusinesses]=useState<Business[]>([])
+  const [financeReady,setFinanceReady]=useState(false)
+  const [financeView,setFinanceView]=useState<FinanceView>('resumo')
+  const [financePeriod,setFinancePeriod]=useState(todayLocal().slice(0,7))
+  const [expenseBusiness,setExpenseBusiness]=useState('')
   const [installments,setInstallments]=useState<Installment[]>([])
   const [query,setQuery]=useState('')
   const [showPerson,setShowPerson]=useState(false)
@@ -75,6 +91,7 @@ export default function App(){
   const [loanFilter,setLoanFilter]=useState<'all'|'pending'|'late'|'paid'>('all')
   const [period,setPeriod]=useState(today().slice(0,7))
   const [busy,setBusy]=useState(false)
+  const [showAssistant,setShowAssistant]=useState(false)
 
   useEffect(()=>{
     if(!supabase){setLoading(false);return}
@@ -90,10 +107,12 @@ export default function App(){
       supabase.from('people').select('id,full_name,phone').eq('user_id',uid).order('full_name'),
       supabase.from('receivables').select('*').eq('user_id',uid).order('created_at',{ascending:false}),
       supabase.from('payments').select('id,receivable_id,amount,payment_date,notes').eq('user_id',uid).order('payment_date',{ascending:false}),
-      supabase.from('expenses').select('id,description,amount,category,expense_date').eq('user_id',uid).order('expense_date',{ascending:false})
+      supabase.from('expenses').select('*').eq('user_id',uid).order('expense_date',{ascending:false})
     ])
     if(p.error||r.error||pa.error||e.error){setNotice('Não foi possível carregar todos os dados. Confira a conexão e as permissões.')}
     setPeople(p.data||[]);setReceivables(r.data||[]);setPayments(pa.data||[]);setExpenses(e.data||[])
+    const [inc,biz]=await Promise.all([supabase.from('incomes').select('id,description,amount,category,income_date,business_id,notes').eq('user_id',uid).order('income_date',{ascending:false}),supabase.from('businesses').select('id,name,kind,document,notes').eq('user_id',uid).order('name')])
+    setFinanceReady(!inc.error&&!biz.error);setIncomes(inc.data||[]);setBusinesses(biz.data||[])
     const inst=await supabase.from('installments').select('id,receivable_id,installment_number,amount_due,due_date,status').eq('user_id',uid).order('installment_number')
     setInstallments(inst.data||[])
     // Mantém o status gravado no banco igual ao saldo calculado (ex.: depois de excluir um recebimento).
@@ -135,7 +154,7 @@ export default function App(){
   const filteredExpenses=expenses.filter(e=>(e.description+' '+(e.category||'')).toLowerCase().includes(query.toLowerCase()))
   const lateLoans=activeLoans.filter(r=>balanceOf(r).overdue>0)
   const soonLimit=addDaysIso(today(),7)
-  const nextDue=(r:Receivable)=>{const own=usesCalc(r)?installments.filter(i=>i.receivable_id===r.id&&i.due_date>=today()).map(i=>i.due_date).sort()[0]:undefined;return own||(r.due_date&&r.due_date>=today()?r.due_date:undefined)}
+  const nextDue=(r:Receivable)=>{const t=loanTerms(r);const cands=[usesCalc(r)?installments.filter(i=>i.receivable_id===r.id&&i.due_date>=today()).map(i=>i.due_date).sort()[0]:undefined,r.due_date&&r.due_date>=today()?r.due_date:undefined,t.enabled&&t.mode!=='fixed'&&r.start_date?nextMonthlyAfter(r.start_date,today()):undefined].filter(Boolean) as string[];return cands.sort()[0]}
   const dueSoon=activeLoans.filter(r=>{const b=balanceOf(r);const d=nextDue(r);return b.outstanding>0&&b.overdue<=0&&!!d&&d<=soonLimit})
   const alertCount=lateLoans.length+dueSoon.length
   const detail=receivables.find(r=>r.id===detailId)||null
@@ -166,7 +185,7 @@ export default function App(){
     if(!confirm(`Excluir ${p.full_name}?`))return
     await run(()=>supabase!.from('people').delete().eq('id',p.id).eq('user_id',session.user.id),'Pessoa excluída.')
   }
-  function openExpense(x?:Expense){setEditExpenseId(x?.id||null);setExpenseName(x?.description||'');setExpenseAmount(x?String(x.amount):'');setExpenseCategory(x?.category||'Geral');setExpenseDate(x?.expense_date||today());setShowExpense(true)}
+  function openExpense(x?:Expense){setEditExpenseId(x?.id||null);setExpenseBusiness(x?.business_id||'');setExpenseName(x?.description||'');setExpenseAmount(x?String(x.amount):'');setExpenseCategory(x?.category||'Geral');setExpenseDate(x?.expense_date||today());setShowExpense(true)}
   async function deleteExpense(x:Expense){
     if(!confirm(`Excluir a despesa "${x.description}" (${money(Number(x.amount))})?`))return
     await run(()=>supabase!.from('expenses').delete().eq('id',x.id).eq('user_id',session.user.id),'Despesa excluída.')
@@ -209,70 +228,234 @@ export default function App(){
     const {error}=await supabase.auth.signInWithOAuth({provider:'google',options:{redirectTo:window.location.origin}})
     if(error)setAuthError(error.message.includes('provider is not enabled')?'Login com Google ainda não foi ativado no Supabase (Authentication → Providers → Google).':error.message)
   }
+  async function createPerson(name:string,phone:string):Promise<string|null>{
+    if(!supabase||!session?.user)return null
+    const {data,error}=await supabase.from('people').insert({user_id:session.user.id,full_name:name.trim(),phone:phone.trim()||null}).select('id').single()
+    if(error){setNotice(error.message);return null}
+    setNotice('Pessoa cadastrada com sucesso.');await loadData();return data?.id||null
+  }
   async function addPerson(e:FormEvent){
     e.preventDefault();if(!supabase||!session?.user)return
     const data={full_name:personName.trim(),phone:personPhone.trim()||null}
     const {error}=editPersonId?await supabase.from('people').update(data).eq('id',editPersonId).eq('user_id',session.user.id):await supabase.from('people').insert({user_id:session.user.id,...data})
     if(error){setNotice(error.message);return}setPersonName('');setPersonPhone('');setShowPerson(false);setNotice(editPersonId?'Pessoa atualizada.':'Pessoa cadastrada com sucesso.');setEditPersonId(null);loadData()
   }
-  async function addLoan(e:FormEvent){
-    e.preventDefault();if(!supabase||!session?.user)return
-    const li=loanPlan.terms
+  async function createLoan(p:{personId:string;title:string;amount:number;start:string;due:string;plan:LoanPlan}):Promise<boolean>{
+    if(!supabase||!session?.user)return false
+    const li=p.plan.terms
     const useInterest=li.enabled
     const rate=useInterest?Number(li.rate||0):0
-    const lf=loanPlan.lateFee
-    const n=loanPlan.installments&&loanPlan.installments>0?Math.floor(loanPlan.installments):null
-    if(useInterest&&!(rate>0)){setNotice('Informe a taxa de juros ou escolha "Sem juros".');return}
-    if(lf.enabled&&!(Number(lf.value)>0)){setNotice('Informe o valor cobrado por dia de atraso ou desligue "Cobrar por atraso".');return}
-    if((useInterest||lf.enabled||n)&&!settingsReady){setNotice('Para usar juros, parcelas ou atraso, execute antes a migração no Supabase.');return}
-    const start=loanStart||today()
+    const lf=p.plan.lateFee
+    const n=p.plan.installments&&p.plan.installments>0?Math.floor(p.plan.installments):null
+    if(!p.personId){setNotice('Escolha a pessoa.');return false}
+    if(!(p.amount>0)){setNotice('Informe um valor maior que zero.');return false}
+    if(useInterest&&!(rate>0)){setNotice('Informe a taxa de juros ou escolha "Sem juros".');return false}
+    if(lf.enabled&&!(Number(lf.value)>0)){setNotice('Informe o valor cobrado por dia de atraso ou desligue "Cobrar por atraso".');return false}
+    if((useInterest||lf.enabled||n)&&!settingsReady){setNotice('Para usar juros, parcelas ou atraso, execute antes a migração no Supabase.');return false}
+    const start=p.start||today()
     const lateValue=Number(lf.value)||0
     const extra=settingsReady?{calc_version:1,interest_enabled:useInterest,interest_mode:useInterest?li.mode:null,interest_period:useInterest&&li.mode!=='fixed'?li.period:null,interest_base:useInterest&&li.mode!=='fixed'?li.base:null,late_interest_mode:lf.enabled?lf.type:'none',late_interest_rate:lf.enabled&&lf.type==='daily_percent'?lateValue:0,late_fee_fixed_daily:lf.enabled&&lf.type==='fixed_daily'?lateValue:0,late_grace_days:lf.enabled?Math.max(0,Math.floor(Number(lf.graceDays)||0)):0}:{}
-    const {data:created,error}=await supabase.from('receivables').insert({user_id:session.user.id,person_id:loanPerson,title:loanTitle.trim(),principal:Number(loanAmount),monthly_interest_rate:rate,...extra,start_date:start,due_date:n?null:(loanDue||null),status:'open'}).select('id').single()
-    if(error){setNotice(error.message);return}
+    const {data:created,error}=await supabase.from('receivables').insert({user_id:session.user.id,person_id:p.personId,title:p.title.trim(),principal:p.amount,monthly_interest_rate:rate,...extra,start_date:start,due_date:n?null:(p.due||null),status:'open'}).select('id').single()
+    if(error){setNotice(error.message);return false}
     if(n&&created){
-      const total=Number(loanAmount)*(useInterest&&li.mode==='fixed'?1+rate/100:1)
-      const rows=buildInstallments(total,n,loanDue||addMonthsIso(start,1)).map((it,idx)=>({user_id:session.user.id,receivable_id:created.id,installment_number:idx+1,amount_due:it.amount_due,due_date:it.due_date,status:'pending'}))
+      const total=p.amount*(useInterest&&li.mode==='fixed'?1+rate/100:1)
+      const rows=buildInstallments(total,n,p.due||addMonthsIso(start,1)).map((it,idx)=>({user_id:session.user.id,receivable_id:created.id,installment_number:idx+1,amount_due:it.amount_due,due_date:it.due_date,status:'pending'}))
       const ins=await supabase.from('installments').insert(rows)
-      if(ins.error){await supabase.from('receivables').delete().eq('id',created.id).eq('user_id',session.user.id);setNotice('Não foi possível criar as parcelas: '+ins.error.message);return}
+      if(ins.error){await supabase.from('receivables').delete().eq('id',created.id).eq('user_id',session.user.id);setNotice('Não foi possível criar as parcelas: '+ins.error.message);return false}
     }
-    setShowLoan(false);setLoanTitle('');setLoanAmount('');setLoanDue('');setNotice('Valor emprestado registrado.');loadData()
+    setNotice('Valor emprestado registrado.');await loadData();return true
+  }
+  async function addLoan(e:FormEvent){
+    e.preventDefault()
+    const ok=await createLoan({personId:loanPerson,title:loanTitle,amount:Number(loanAmount),start:loanStart,due:loanDue,plan:loanPlan})
+    if(ok){setShowLoan(false);setLoanTitle('');setLoanAmount('');setLoanDue('')}
+  }
+  async function createExpense(p:{description:string;amount:number;category:string;date:string;businessId?:string|null}):Promise<boolean>{
+    if(!supabase||!session?.user)return false
+    if(!(p.amount>0)||!p.description.trim()){setNotice('Informe a descrição e um valor maior que zero.');return false}
+    const {error}=await supabase.from('expenses').insert({user_id:session.user.id,description:p.description.trim(),amount:p.amount,category:CATEGORIES.includes(p.category)?p.category:'Geral',expense_date:p.date||today(),...(financeReady&&p.businessId?{business_id:p.businessId}:{})})
+    if(error){setNotice(error.message);return false}
+    setNotice('Saída registrada.');await loadData();return true
+  }
+  async function createIncome(p:{description:string;amount:number;category:string;date:string;businessId?:string|null;notes?:string|null}):Promise<boolean>{
+    if(!supabase||!session?.user)return false
+    if(!financeReady){setNotice('Para registrar entradas, execute antes a migração de Finanças no Supabase.');return false}
+    const {error}=await saveIncome(supabase,session.user.id,{description:p.description,amount:p.amount,category:p.category,income_date:p.date||today(),business_id:p.businessId||null,notes:p.notes||null})
+    if(error){setNotice(error.message);return false}
+    setNotice('Entrada registrada.');await loadData();return true
+  }
+  async function createBusiness(name:string,kind:string):Promise<string|null>{
+    if(!supabase||!session?.user)return null
+    if(!financeReady){setNotice('Para cadastrar empresas, execute antes a migração de Finanças no Supabase.');return null}
+    const {data,error}=await saveBusiness(supabase,session.user.id,{name,kind,document:null,notes:null})
+    if(error){setNotice(error.message);return null}
+    setNotice('Empresa cadastrada.');await loadData();return (data as any)?.id||null
   }
   async function addExpense(e:FormEvent){
     e.preventDefault();if(!supabase||!session?.user)return
     if(!(Number(expenseAmount)>0)){setNotice('Informe um valor maior que zero.');return}
-    const data={description:expenseName.trim(),amount:Number(expenseAmount),category:expenseCategory,expense_date:expenseDate||today()}
+    const data={description:expenseName.trim(),amount:Number(expenseAmount),category:expenseCategory,expense_date:expenseDate||today(),...(financeReady?{business_id:expenseBusiness||null}:{})}
     const {error}=editExpenseId?await supabase.from('expenses').update(data).eq('id',editExpenseId).eq('user_id',session.user.id):await supabase.from('expenses').insert({user_id:session.user.id,...data})
     if(error){setNotice(error.message);return}setShowExpense(false);setExpenseName('');setExpenseAmount('');setNotice(editExpenseId?'Despesa atualizada.':'Despesa registrada.');setEditExpenseId(null);loadData()
   }
-  async function addPayment(e:FormEvent){
-    e.preventDefault();if(!supabase||!session?.user||!showPayment)return
-    const amount=Number(paymentAmount);const remaining=outstanding(showPayment)
-    if(amount<=0||Math.round(amount*100)>Math.round(remaining*100)){setNotice('Informe um valor maior que zero e até o saldo pendente.');return}
-    if(paymentDate>today()){setNotice('A data do recebimento não pode estar no futuro.');return}
-    const {error}=await supabase.from('payments').insert({user_id:session.user.id,receivable_id:showPayment.id,amount,payment_date:paymentDate||today(),notes:paymentNotes.trim()||null})
-    if(error){setNotice(error.message);return}
+  async function createPayment(loanId:string,amount:number,date:string,notes:string):Promise<boolean>{
+    if(!supabase||!session?.user)return false
+    const r=receivables.find(x=>x.id===loanId)
+    if(!r){setNotice('Escolha o empréstimo.');return false}
+    const remaining=outstanding(r)
+    if(!(amount>0)||Math.round(amount*100)>Math.round(remaining*100)){setNotice('Informe um valor maior que zero e até o saldo pendente.');return false}
+    if((date||today())>today()){setNotice('A data do recebimento não pode estar no futuro.');return false}
+    const {error}=await supabase.from('payments').insert({user_id:session.user.id,receivable_id:r.id,amount,payment_date:date||today(),notes:notes.trim()||null})
+    if(error){setNotice(error.message);return false}
     const next=Math.round((remaining-amount)*100)/100
-    await supabase.from('receivables').update({status:next<=0?'paid':'partial'}).eq('id',showPayment.id).eq('user_id',session.user.id)
-    setShowPayment(null);setPaymentAmount('');setNotice('Pagamento registrado.');loadData()
+    await supabase.from('receivables').update({status:next<=0?'paid':'partial'}).eq('id',r.id).eq('user_id',session.user.id)
+    setNotice('Pagamento registrado.');await loadData();return true
   }
-  const nav=[{id:'overview' as Tab,label:'Visão geral',short:'Início',icon:LayoutDashboard},{id:'people' as Tab,label:'Pessoas',short:'Pessoas',icon:Users},{id:'receivables' as Tab,label:'Valores emprestados',short:'Valores',icon:Wallet},{id:'expenses' as Tab,label:'Despesas',short:'Despesas',icon:CreditCard},{id:'reports' as Tab,label:'Relatórios',short:'Relatórios',icon:TrendingUp},{id:'settings' as Tab,label:'Configurações',short:'Ajustes',icon:Settings}]
+  async function addPayment(e:FormEvent){
+    e.preventDefault();if(!showPayment)return
+    const ok=await createPayment(showPayment.id,Number(paymentAmount),paymentDate,paymentNotes)
+    if(ok){setShowPayment(null);setPaymentAmount('')}
+  }
+  // Assistente de voz
+  async function askAssistant(text:string,context:unknown):Promise<{data?:AssistantAction;error?:string}>{
+    if(!supabase)return {error:'network'}
+    try{
+      const {data,error}=await supabase.functions.invoke('assistente',{body:{text,context}})
+      if(error){
+        const res:any=(error as any).context
+        const status=res?.status
+        let code=''
+        try{code=(await res?.json?.())?.error||''}catch{/* corpo vazio */}
+        if(status===404)return {error:'not_deployed'}
+        return {error:code||(status===401?'unauthorized':status===429?'limit':status===503?'not_configured':'network')}
+      }
+      if(!data?.action)return {error:'ai_error'}
+      return {data:data as AssistantAction}
+    }catch{return {error:'network'}}
+  }
+  function voiceAnswer(q:VoiceQuery):{text:string;go?:()=>void;goLabel?:string}{
+    const close=()=>setShowAssistant(false)
+    const openLoansOf=(pid:string)=>activeLoans.filter(r=>r.person_id===pid&&balanceOf(r).outstanding>0)
+    if(q.tipo==='saldo_pessoa'){
+      const p=resolvePerson(people,q.pessoa_id,q.pessoa_nome)
+      if(!p)return {text:q.pessoa_nome?`Não achei ${q.pessoa_nome} na sua lista de pessoas.`:'De qual pessoa você quer saber?'}
+      const loans=openLoansOf(p.id)
+      if(!loans.length)return {text:`${p.full_name} não deve nada no momento.`}
+      const open=loans.reduce((a,r)=>a+balanceOf(r).outstanding,0),late=loans.reduce((a,r)=>a+balanceOf(r).overdue,0)
+      return {text:`${p.full_name} deve ${money(open)}${loans.length>1?` em ${loans.length} empréstimos`:''}${late>0?`, e ${money(late)} já está vencido`:''}.`,go:()=>{close();if(loans.length===1)setDetailId(loans[0].id);else{setTab('receivables');setLoanFilter('pending');setQuery(p.full_name)}},goLabel:'Ver detalhes'}
+    }
+    if(q.tipo==='atrasados'){
+      if(!lateLoans.length)return {text:'Ninguém está atrasado. Está tudo em dia!'}
+      const list=lateLoans.slice(0,5).map(r=>`${personNameOf(r.person_id)}, ${money(balanceOf(r).overdue)}`).join('; ')
+      return {text:`${plural(lateLoans.length,'registro em atraso','registros em atraso')}: ${list}${lateLoans.length>5?' e outros':''}.`,go:()=>{close();setTab('receivables');setLoanFilter('late');setQuery('')},goLabel:'Ver atrasados'}
+    }
+    if(q.tipo==='total_a_receber'){
+      const n=activeLoans.filter(r=>balanceOf(r).outstanding>0).length,late=lateLoans.reduce((a,r)=>a+balanceOf(r).overdue,0)
+      return {text:`Você tem ${money(totalOpen)} a receber em ${plural(n,'empréstimo','empréstimos')}${late>0?`, sendo ${money(late)} vencido`:''}.`,go:()=>{close();setTab('receivables');setLoanFilter('pending');setQuery('')},goLabel:'Ver valores'}
+    }
+    if(q.tipo==='proximos_vencimentos'){
+      const limit=addDaysIso(today(),7)
+      const soon=activeLoans.map(r=>({r,d:nextDue(r),b:balanceOf(r)})).filter(x=>x.b.outstanding>0&&x.b.overdue<=0&&x.d&&x.d<=limit).sort((a,b)=>a.d!.localeCompare(b.d!))
+      if(!soon.length)return {text:'Nada vence nos próximos 7 dias.'}
+      return {text:`Nos próximos 7 dias: ${soon.slice(0,5).map(x=>`${personNameOf(x.r.person_id)} em ${dateBR(x.d)}`).join('; ')}.`,go:()=>{close();setShowAlerts(true)},goLabel:'Ver vencimentos'}
+    }
+    const ym=q.mes&&/^\d{4}-\d{2}$/.test(q.mes)?q.mes:today().slice(0,7)
+    const all=q.mes==='all'
+    const inPeriod=(d?:string|null)=>all||(d||'').slice(0,7)===ym
+    const periodName=all?'No total,':`Em ${monthLabel(ym).toLowerCase()},`
+    const debtors=people.map(p=>{const ls=openLoansOf(p.id);return {p,open:ls.reduce((a,r)=>a+balanceOf(r).outstanding,0),late:ls.reduce((a,r)=>a+balanceOf(r).overdue,0)}}).filter(x=>x.open>0).sort((a,b)=>b.open-a.open)
+    if(q.tipo==='quem_deve'){
+      if(!debtors.length)return {text:'Ninguém te deve nada no momento.'}
+      return {text:`${plural(debtors.length,'pessoa te deve','pessoas te devem')}: ${debtors.slice(0,5).map(x=>`${x.p.full_name}, ${money(x.open)}`).join('; ')}${debtors.length>5?' e outras':''}.`,go:()=>{close();setTab('receivables');setLoanFilter('pending');setQuery('')},goLabel:'Ver valores'}
+    }
+    if(q.tipo==='maior_devedor'){
+      if(!debtors.length)return {text:'Ninguém te deve nada no momento.'}
+      const top=debtors[0]
+      return {text:`Quem mais te deve é ${top.p.full_name}: ${money(top.open)}${top.late>0?`, com ${money(top.late)} vencido`:''}.`,go:()=>{close();setTab('receivables');setLoanFilter('pending');setQuery(top.p.full_name)},goLabel:'Ver detalhes'}
+    }
+    if(q.tipo==='pago_pessoa'){
+      const p=resolvePerson(people,q.pessoa_id,q.pessoa_nome)
+      if(!p)return {text:q.pessoa_nome?`Não achei ${q.pessoa_nome} na sua lista de pessoas.`:'De qual pessoa você quer saber?'}
+      const ids=new Set(receivables.filter(r=>r.person_id===p.id).map(r=>r.id))
+      const paid=payments.filter(x=>ids.has(x.receivable_id)&&(!q.mes||inPeriod(x.payment_date))).reduce((a,x)=>a+Number(x.amount),0)
+      return {text:paid>0?`${p.full_name} já te pagou ${money(paid)}${q.mes&&!all?` em ${monthLabel(ym).toLowerCase()}`:''}.`:`${p.full_name} ainda não fez nenhum pagamento${q.mes&&!all?' nesse mês':''}.`}
+    }
+    if(q.tipo==='gastos_mes'){
+      const list=expenses.filter(e=>inPeriod(e.expense_date))
+      const total=list.reduce((a,e)=>a+Number(e.amount),0)
+      return {text:total>0?`${periodName} você gastou ${money(total)} em ${plural(list.length,'despesa','despesas')}.`:`${periodName} não há despesas registradas.`,go:()=>{close();setTab('expenses')},goLabel:'Ver despesas'}
+    }
+    if(q.tipo==='gastos_categoria'){
+      const by:Record<string,number>={}
+      for(const e of expenses.filter(e=>inPeriod(e.expense_date)))by[e.category||'Geral']=(by[e.category||'Geral']||0)+Number(e.amount)
+      const top=Object.entries(by).sort((a,b)=>b[1]-a[1])
+      if(!top.length)return {text:`${periodName} não há despesas registradas.`}
+      return {text:`${periodName} você mais gastou com ${top[0][0]}: ${money(top[0][1])}.${top[1]?` Depois vem ${top[1][0]}, com ${money(top[1][1])}.`:''}`,go:()=>{close();setPeriod(all?'all':ym);setTab('reports')},goLabel:'Abrir relatório'}
+    }
+    if(q.tipo==='recebido_mes'){
+      const total=payments.filter(x=>inPeriod(x.payment_date)).reduce((a,x)=>a+Number(x.amount),0)
+      const inc=financeTotals(incomes,expenses,all?'all':ym).income
+      if(financeReady&&inc>0)return {text:`${periodName} entraram ${money(inc)} nas suas finanças${total>0?` e ${money(total)} de pagamentos de empréstimos`:''}.`,go:()=>{close();setFinancePeriod(all?'all':ym);setFinanceView('entradas');setTab('expenses')},goLabel:'Ver entradas'}
+      return {text:total>0?`${periodName} você recebeu ${money(total)} de empréstimos.`:`${periodName} ainda não entrou nenhum recebimento.`,go:()=>{close();setPeriod(all?'all':ym);setTab('reports')},goLabel:'Abrir relatório'}
+    }
+    const goFinance=(v:FinanceView)=>()=>{close();setFinancePeriod(all?'all':ym);setFinanceView(v);setTab('expenses')}
+    if(q.tipo==='ganhos_mes'){
+      const t=financeTotals(incomes,expenses,all?'all':ym)
+      return {text:t.income>0?`${periodName} você ganhou ${money(t.income)} em ${plural(t.incomeCount,'entrada','entradas')}.`:`${periodName} ainda não há entradas registradas.`,go:goFinance('entradas'),goLabel:'Ver entradas'}
+    }
+    if(q.tipo==='saldo_mes'){
+      const t=financeTotals(incomes,expenses,all?'all':ym)
+      if(!t.income&&!t.expense)return {text:`${periodName} ainda não há entradas nem saídas registradas.`}
+      return {text:`${periodName} entrou ${money(t.income)} e saiu ${money(t.expense)}. ${t.balance>=0?`Sobrou ${money(t.balance)}.`:`Faltou ${money(-t.balance)}: você gastou mais do que ganhou.`}`,go:goFinance('resumo'),goLabel:'Ver resumo'}
+    }
+    if(q.tipo==='ganhos_categoria'){
+      const by:Record<string,number>={}
+      for(const i of incomes.filter(i=>inPeriod(i.income_date)))by[i.category||'Outros']=(by[i.category||'Outros']||0)+Number(i.amount)
+      const top=Object.entries(by).sort((a,b)=>b[1]-a[1])
+      if(!top.length)return {text:`${periodName} ainda não há entradas registradas.`}
+      return {text:`${periodName} a maior parte do seu dinheiro veio de ${top[0][0]}: ${money(top[0][1])}.${top[1]?` Depois vem ${top[1][0]}, com ${money(top[1][1])}.`:''}`,go:goFinance('resumo'),goLabel:'Ver resumo'}
+    }
+    if(q.tipo==='empresa_resumo'){
+      const b=businesses.find(x=>x.id===q.empresa_id)
+      if(!b)return {text:q.empresa_nome?`Não achei a empresa ${q.empresa_nome}.`:'De qual empresa você quer saber?'}
+      const t=financeTotals(incomes,expenses,all?'all':ym,b.id)
+      return {text:`${periodName} ${b.name} faturou ${money(t.income)} e teve ${money(t.expense)} de custos. ${t.balance>=0?`Lucro de ${money(t.balance)}.`:`Prejuízo de ${money(-t.balance)}.`}`,go:goFinance('empresas'),goLabel:'Ver empresas'}
+    }
+    if(q.tipo==='emprestado'){
+      const list=activeLoans.filter(r=>!q.mes||inPeriod(r.start_date))
+      const total=list.reduce((a,r)=>a+Number(r.principal),0)
+      return {text:total>0?`${q.mes&&!all?`${periodName} você`:'Você já'} emprestou ${money(total)} em ${plural(list.length,'empréstimo','empréstimos')}.`:'Nenhum empréstimo nesse período.',go:()=>{close();setTab('receivables');setLoanFilter('all');setQuery('')},goLabel:'Ver valores'}
+    }
+    if(q.tipo==='pessoas'){
+      return {text:people.length?`Você tem ${plural(people.length,'pessoa cadastrada','pessoas cadastradas')}, e ${plural(debtors.length,'delas te deve','delas te devem')} no momento.`:'Você ainda não cadastrou ninguém.',go:()=>{close();setTab('people')},goLabel:'Ver pessoas'}
+    }
+    const rec=payments.filter(p=>p.payment_date.slice(0,7)===ym).reduce((a,p)=>a+Number(p.amount),0)
+    const exp=expenses.filter(e=>e.expense_date.slice(0,7)===ym).reduce((a,e)=>a+Number(e.amount),0)
+    const lent=activeLoans.filter(r=>(r.start_date||'').slice(0,7)===ym).reduce((a,r)=>a+Number(r.principal),0)
+    const ft=financeTotals(incomes,expenses,ym)
+    if(financeReady&&(ft.income>0||ft.expense>0))return {text:`${monthLabel(ym)}: entrou ${money(ft.income)}, saiu ${money(ft.expense)} e ${ft.balance>=0?`sobrou ${money(ft.balance)}`:`faltou ${money(-ft.balance)}`}. Nos empréstimos você recebeu ${money(rec)} e emprestou ${money(lent)}.`,go:goFinance('resumo'),goLabel:'Ver resumo'}
+    return {text:`${monthLabel(ym)}: você recebeu ${money(rec)}, gastou ${money(exp)} e emprestou ${money(lent)}.`,go:()=>{close();setPeriod(ym);setTab('reports')},goLabel:'Abrir relatório'}
+  }
+  function voiceReport(mes:string){setPeriod(mes==='all'||/^\d{4}-\d{2}$/.test(mes)?mes:today().slice(0,7));setTab('reports');setShowAssistant(false);setNotice('Abrindo o relatório.')}
+  const nav=[{id:'overview' as Tab,label:'Visão geral',short:'Início',icon:LayoutDashboard},{id:'people' as Tab,label:'Pessoas',short:'Pessoas',icon:Users},{id:'receivables' as Tab,label:'Valores emprestados',short:'Valores',icon:Wallet},{id:'expenses' as Tab,label:'Finanças',short:'Finanças',icon:PiggyBank},{id:'reports' as Tab,label:'Relatórios',short:'Relatórios',icon:TrendingUp},{id:'settings' as Tab,label:'Configurações',short:'Ajustes',icon:Settings}]
   const title=nav.find(n=>n.id===tab)?.label||'Visão geral'
   if(loading)return <div className="loading">NEXUS <span>FINANCE</span><small>Preparando seu painel...</small></div>
   if(!session)return <main className="auth-shell"><div className="auth-card"><div className="brand-mark">N</div><div className="eyebrow">NEXUS WORKS DIGITAL</div><h1>NEXUS <span>FINANCE</span></h1><p className="muted">Seu dinheiro organizado. Seus registros sob controle.</p>{!isSupabaseConfigured?<div className="alert">Conecte o Supabase configurando as variáveis VITE_SUPABASE_URL e VITE_SUPABASE_PUBLISHABLE_KEY.</div>:null}<button type="button" className="google-button" onClick={signInWithGoogle} disabled={!isSupabaseConfigured}><svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>Continuar com Google</button><div className="auth-divider"><span>ou com e-mail</span></div><form onSubmit={authSubmit} className="form-stack"><label>E-mail<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="voce@email.com"/></label><label>Senha<input type="password" value={password} onChange={e=>setPassword(e.target.value)} minLength={6} required placeholder="Mínimo de 6 caracteres"/></label>{authError&&<div className="alert">{authError}</div>}<button className="primary wide" disabled={!isSupabaseConfigured}>{authMode==='login'?'Entrar na minha conta':'Criar conta'}</button></form><button className="text-button" onClick={()=>{setAuthMode(authMode==='login'?'signup':'login');setAuthError('')}}>{authMode==='login'?'Ainda não tem conta? Criar cadastro':'Já tem conta? Fazer login'}</button><div className="secure-note">Acesso privado e dados protegidos por usuário.</div></div></main>
   return <div className="app-shell"><aside className="sidebar"><div className="brand"><div className="brand-mark small">N</div><div><b>NEXUS</b><span>FINANCE</span></div></div><div className="side-label">MENU PRINCIPAL</div><nav>{nav.map(n=><button key={n.id} className={tab===n.id?'nav-item active':'nav-item'} onClick={()=>{setTab(n.id);setQuery('')}}><n.icon size={18}/><span className="nav-label">{n.label}</span><span className="nav-short">{n.short}</span>{tab===n.id&&<ChevronRight size={15}/>}</button>)}</nav><div className="side-bottom"><div className="profile-chip"><div className="avatar">{session.user.email?.[0]?.toUpperCase()}</div><div className="profile-text"><b>Minha conta</b><small>{session.user.email}</small></div></div><button className="nav-item logout" onClick={()=>supabase?.auth.signOut()}><LogOut size={18}/> Sair</button></div></aside>
   <main className="main"><header className="topbar"><div><div className="eyebrow">PAINEL FINANCEIRO</div><h2>{title}</h2></div><div className="top-actions"><div className="date-pill"><CalendarDays size={15}/>{new Date().toLocaleDateString('pt-BR',{day:'2-digit',month:'short',year:'numeric'})}</div><button className="icon-button bell" onClick={()=>setShowAlerts(true)} aria-label="Vencimentos"><Bell size={18}/>{alertCount>0&&<span className="badge">{alertCount}</span>}</button></div></header>
   {notice&&<div className="toast" onClick={()=>setNotice('')}>{notice}<X size={15}/></div>}
-  {tab==='overview'&&<><section className="welcome-row"><div><h3>Bem-vindo de volta 👋</h3><p>Acompanhe seus valores, recebimentos e despesas em um só lugar.</p></div><button className="primary" onClick={openLoan}><Plus size={17}/> Novo registro</button></section>{lateLoans.length>0&&<button className="late-banner" onClick={()=>{setTab('receivables');setLoanFilter('late')}}><Clock size={17}/><span><b>{lateLoans.length} registro(s) em atraso</b> · {money(lateLoans.reduce((a,r)=>a+balanceOf(r).overdue,0))} vencido(s)</span><ChevronRight size={16}/></button>}<section className="stats-grid"><Stat icon={Wallet} label="Saldo a receber" value={money(totalOpen)} tone="blue" detail={receivables.some(r=>r.interest_enabled)?"Pendente, juros incluídos":"Principal em aberto"}/><Stat icon={ArrowDownLeft} label="Total recebido" value={money(totalReceived)} tone="green" detail="Pagamentos registrados"/><Stat icon={ArrowUpRight} label="Despesas registradas" value={money(totalExpenses)} tone="orange" detail="Saídas cadastradas"/><Stat icon={Users} label="Pessoas cadastradas" value={String(people.length)} tone="purple" detail="Contatos no controle"/></section><section className="content-grid"><div className="panel"><div className="panel-head"><div><h3>Últimos valores emprestados</h3><p>Toque em um registro para ver os detalhes</p></div><button className="link-button" onClick={()=>setTab('receivables')}>Ver todos <ChevronRight size={15}/></button></div><LoanTable rows={receivables.slice(0,5)} people={people} balanceOf={balanceOf} installmentCount={installmentCount} onPay={openPayment} onOpen={r=>setDetailId(r.id)}/></div><div className="panel quick-panel"><h3>Acesso rápido</h3><p>O que deseja registrar agora?</p><button onClick={()=>openPerson()}><span className="quick-icon blue"><Users size={18}/></span><span><b>Nova pessoa</b><small>Adicionar contato</small></span><ChevronRight size={16}/></button><button onClick={openLoan}><span className="quick-icon green"><CircleDollarSign size={18}/></span><span><b>Valor emprestado</b><small>Registrar novo valor</small></span><ChevronRight size={16}/></button><button onClick={()=>openExpense()}><span className="quick-icon orange"><CreditCard size={18}/></span><span><b>Nova despesa</b><small>Registrar uma saída</small></span><ChevronRight size={16}/></button></div></section></>}
+  {tab==='overview'&&<><section className="welcome-row"><div><h3>Bem-vindo de volta 👋</h3><p>Acompanhe seus valores, recebimentos e despesas em um só lugar.</p></div><button className="primary" onClick={openLoan}><Plus size={17}/> Novo registro</button></section>{lateLoans.length>0&&<button className="late-banner" onClick={()=>{setTab('receivables');setLoanFilter('late')}}><Clock size={17}/><span><b>{plural(lateLoans.length,'registro em atraso','registros em atraso')}</b> · {money(lateLoans.reduce((a,r)=>a+balanceOf(r).overdue,0))} vencido{lateLoans.length===1?'':'s'}</span><ChevronRight size={16}/></button>}<section className="stats-grid"><Stat icon={Wallet} label="Saldo a receber" value={money(totalOpen)} tone="blue" detail={receivables.some(r=>r.interest_enabled)?"Pendente, juros incluídos":"Principal em aberto"}/><Stat icon={ArrowDownLeft} label="Total recebido" value={money(totalReceived)} tone="green" detail="Pagamentos registrados"/><Stat icon={ArrowUpRight} label={financeReady?"Sobrou no mês":"Despesas registradas"} value={financeReady?money(financeTotals(incomes,expenses,today().slice(0,7)).balance):money(totalExpenses)} tone="orange" detail={financeReady?`Entrou ${money(financeTotals(incomes,expenses,today().slice(0,7)).income)} · saiu ${money(financeTotals(incomes,expenses,today().slice(0,7)).expense)}`:"Saídas cadastradas"}/><Stat icon={Users} label="Pessoas cadastradas" value={String(people.length)} tone="purple" detail="Contatos no controle"/></section><section className="content-grid"><div className="panel"><div className="panel-head"><div><h3>Últimos valores emprestados</h3><p>Toque em um registro para ver os detalhes</p></div><button className="link-button" onClick={()=>setTab('receivables')}>Ver todos <ChevronRight size={15}/></button></div><LoanTable rows={receivables.slice(0,5)} people={people} balanceOf={balanceOf} installmentCount={installmentCount} dueOf={nextDue} onPay={openPayment} onOpen={r=>setDetailId(r.id)}/></div><div className="panel quick-panel"><h3>Acesso rápido</h3><p>O que deseja registrar agora?</p><button onClick={()=>openPerson()}><span className="quick-icon blue"><Users size={18}/></span><span><b>Nova pessoa</b><small>Adicionar contato</small></span><ChevronRight size={16}/></button><button onClick={openLoan}><span className="quick-icon green"><CircleDollarSign size={18}/></span><span><b>Valor emprestado</b><small>Registrar novo valor</small></span><ChevronRight size={16}/></button><button onClick={()=>{setTab('expenses');setFinanceView('entradas')}}><span className="quick-icon green"><ArrowDownLeft size={18}/></span><span><b>Nova entrada</b><small>Salário, vendas, serviços</small></span><ChevronRight size={16}/></button><button onClick={()=>openExpense()}><span className="quick-icon orange"><CreditCard size={18}/></span><span><b>Nova saída</b><small>Registrar um gasto</small></span><ChevronRight size={16}/></button></div></section></>}
   {tab==='people'&&<section className="panel page-panel"><div className="panel-head"><div><h3>Pessoas</h3><p>Contatos relacionados aos seus registros</p></div><button className="primary" onClick={()=>openPerson()}><Plus size={17}/> Nova pessoa</button></div><div className="search"><Search size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar pessoa..."/></div><div className="people-grid">{filteredPeople.map(p=><div className="person-card" key={p.id}><div className="avatar large">{p.full_name[0]?.toUpperCase()}</div><div className="person-info"><b>{p.full_name}</b><small>{p.phone||'Sem telefone'}</small><small>{receivables.filter(r=>r.person_id===p.id).length} registro(s){(()=>{const o=activeLoans.filter(r=>r.person_id===p.id).reduce((a,r)=>a+balanceOf(r).outstanding,0);return o>0?' · deve '+money(o):''})()}</small></div><div className="row-actions"><button className="icon-mini" aria-label={'Editar '+p.full_name} onClick={()=>openPerson(p)}><Pencil size={14}/></button><button className="icon-mini danger" aria-label={'Excluir '+p.full_name} onClick={()=>deletePerson(p)}><Trash2 size={14}/></button></div></div>)}{filteredPeople.length===0&&<Empty text={query?'Nenhuma pessoa encontrada.':'Nenhuma pessoa cadastrada ainda.'}/>}</div></section>}
-  {tab==='receivables'&&<section className="panel page-panel"><div className="panel-head"><div><h3>Valores emprestados</h3><p>Principal, juros configurados e saldo pendente</p></div><button className="primary" onClick={openLoan}><Plus size={17}/> Novo registro</button></div><div className="filter-row"><div className="search"><Search size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar por pessoa ou descrição..."/></div><div className="chips">{([['all','Todos'],['pending','Pendentes'],['late','Atrasados'],['paid','Quitados']] as const).map(([id,label])=><button key={id} className={loanFilter===id?'chip active':'chip'} onClick={()=>setLoanFilter(id)}>{label}</button>)}</div></div><LoanTable rows={filteredLoans} people={people} balanceOf={balanceOf} installmentCount={installmentCount} onPay={openPayment} onOpen={r=>setDetailId(r.id)}/></section>}
-  {tab==='expenses'&&<section className="panel page-panel"><div className="panel-head"><div><h3>Despesas</h3><p>Controle suas saídas de dinheiro</p></div><button className="primary" onClick={()=>openExpense()}><Plus size={17}/> Nova despesa</button></div><div className="expense-total"><span>Total registrado</span><b>{money(totalExpenses)}</b></div><div className="search"><Search size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar despesa ou categoria..."/></div><div className="table-wrap"><table><thead><tr><th>Descrição</th><th>Categoria</th><th>Data</th><th>Valor</th><th></th></tr></thead><tbody>{filteredExpenses.map(e=><tr key={e.id}><td>{e.description}</td><td>{e.category||'Geral'}</td><td>{dateBR(e.expense_date)}</td><td className="amount negative">{money(Number(e.amount))}</td><td><div className="row-actions"><button className="icon-mini" aria-label={'Editar '+e.description} onClick={()=>openExpense(e)}><Pencil size={14}/></button><button className="icon-mini danger" aria-label={'Excluir '+e.description} onClick={()=>deleteExpense(e)}><Trash2 size={14}/></button></div></td></tr>)}</tbody></table>{filteredExpenses.length===0&&<Empty text="Nenhuma despesa registrada."/>}</div></section>}
+  {tab==='receivables'&&<section className="panel page-panel"><div className="panel-head"><div><h3>Valores emprestados</h3><p>Principal, juros configurados e saldo pendente</p></div><button className="primary" onClick={openLoan}><Plus size={17}/> Novo registro</button></div><div className="filter-row"><div className="search"><Search size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar por pessoa ou descrição..."/></div><div className="chips">{([['all','Todos'],['pending','Pendentes'],['late','Atrasados'],['paid','Quitados']] as const).map(([id,label])=><button key={id} className={loanFilter===id?'chip active':'chip'} onClick={()=>setLoanFilter(id)}>{label}</button>)}</div></div><LoanTable rows={filteredLoans} people={people} balanceOf={balanceOf} installmentCount={installmentCount} dueOf={nextDue} onPay={openPayment} onOpen={r=>setDetailId(r.id)}/></section>}
+  {tab==='expenses'&&<Finance supabase={supabase!} userId={session.user.id} ready={financeReady} incomes={incomes} expenses={expenses} businesses={businesses} today={today()} period={financePeriod} periodOptions={lastMonths(12,today())} onPeriod={setFinancePeriod} view={financeView} onView={setFinanceView} money={money} dateBR={dateBR} monthLabel={monthLabel} reload={loadData} notify={setNotice} onNewExpense={()=>openExpense()} onEditExpense={e=>openExpense(e as Expense)} onDeleteExpense={e=>deleteExpense(e as Expense)}/>}
   {tab==='reports'&&<section className="page-panel reports"><div className="panel report-head"><div><h3>Relatórios</h3><p>Resumo do período e exportação para planilha (CSV)</p></div><select className="period" value={period} onChange={e=>setPeriod(e.target.value)} aria-label="Período"><option value="all">Todo o período</option>{lastMonths(12,today()).map(m=><option key={m} value={m}>{monthLabel(m)}</option>)}</select></div>
   <section className="stats-grid"><Stat icon={ArrowDownLeft} label="Recebido" value={money(periodReceived)} tone="green" detail="Pagamentos no período"/><Stat icon={ArrowUpRight} label="Despesas" value={money(periodExpenseTotal)} tone="orange" detail={periodExpenses.length+' lançamento(s)'}/><Stat icon={TrendingUp} label="Resultado" value={money(periodReceived-periodExpenseTotal)} tone={periodReceived-periodExpenseTotal>=0?'blue':'orange'} detail="Recebido menos despesas"/><Stat icon={CircleDollarSign} label="Emprestado" value={money(periodLent)} tone="purple" detail="Novos registros no período"/></section>
   <section className="content-grid"><div className="panel"><div className="panel-head"><div><h3>Saldo por pessoa</h3><p>Situação atual de cada contato</p></div></div><div className="table-wrap"><table><thead><tr><th>Pessoa</th><th>Emprestado</th><th>Recebido</th><th>Pendente</th></tr></thead><tbody>{byPerson.map(x=><tr key={x.p.id}><td><b>{x.p.full_name}</b>{x.late&&<span className="status late inline">Atrasado</span>}</td><td>{money(x.lent)}</td><td className="amount positive">{money(x.received)}</td><td className="amount">{money(x.open)}</td></tr>)}</tbody></table>{byPerson.length===0&&<Empty text="Nenhum valor emprestado ainda."/>}</div></div>
   <div className="panel"><h3 className="side-title">Despesas por categoria</h3>{byCategory.length===0?<Empty text="Sem despesas no período."/>:<div className="bars">{byCategory.map(x=><div className="bar-row" key={x.c}><div className="bar-top"><span>{x.c}</span><b>{money(x.v)}</b></div><div className="bar"><span style={{width:(x.v/maxCategory*100)+'%'}}/></div></div>)}</div>}<h3 className="side-title spaced">Exportar para planilha</h3><div className="export-list"><button onClick={exportLoans}><Download size={15}/> Todos os registros</button><button onClick={exportPayments}><Download size={15}/> Recebimentos do período</button><button onClick={exportExpenses}><Download size={15}/> Despesas do período</button></div></div></section></section>}
   {tab==='settings'&&<section className="panel page-panel"><div className="panel-head"><div><h3>Configurações</h3><p>Preferências e segurança da conta</p></div></div><div className="setting-row"><div className="setting-icon"><Settings/></div><div><b>Conta conectada</b><small>{session.user.email}</small></div><span className="status-ok"><Check size={14}/> Protegida</span></div><div className="setting-row"><div className="setting-icon"><Activity/></div><div><b>Banco de dados</b><small>Supabase PostgreSQL com políticas de acesso por usuário</small></div><span className="status-ok">Conectado</span></div><div className="settings-section"><div className="section-title"><BadgePercent size={17}/><div><b>Sugestão para novos empréstimos</b><small>Em cada empréstimo você escolhe se terá juros, parcelas e cobrança por atraso. Aqui fica só o que vem pré-selecionado. Alterar não modifica empréstimos já cadastrados.</small></div></div>{settingsReady?<><PlanChoice value={settingsToPlan(settingsDraft)} onChange={p=>setSettingsDraft(planToSettings(p))} idPrefix="settings"/><button className="primary" onClick={()=>saveSettings(settingsDraft)}><Check size={16}/> Salvar sugestão</button></>:<div className="alert">As configurações de juros ainda não estão disponíveis no banco. Execute a migração <b>supabase/migrations/20261130120000_interest_settings.sql</b> no SQL Editor do Supabase.</div>}</div><div className="setting-row"><div className="setting-icon"><FileText/></div><div><b>Regras financeiras</b><small>As taxas são registradas por operação. Confira os termos aplicáveis antes de utilizá-las.</small></div></div><button className="danger-button" onClick={()=>supabase?.auth.signOut()}><LogOut size={17}/> Encerrar sessão</button></section>}
   <footer>© 2026 NEXUS WORKS DIGITAL <span>Organização financeira simplificada.</span></footer></main>
+  <button className="voice-fab" onClick={()=>setShowAssistant(true)} aria-label="Assistente de voz"><Mic size={22}/><span>Falar</span></button>
+  {showAssistant&&<Modal title="Assessor NEXUS" onClose={()=>setShowAssistant(false)}><Assistant people={people} openLoans={activeLoans.filter(r=>balanceOf(r).outstanding>0).map(r=>({id:r.id,person_id:r.person_id,title:r.title,outstanding:balanceOf(r).outstanding}))} categories={CATEGORIES} incomeCategories={INCOME_CATEGORIES} businesses={financeReady?businesses:[]} onCreateIncome={createIncome} onCreateBusiness={createBusiness} today={today()} basePlan={settingsToPlan(settings)} money={money} ask={import.meta.env.VITE_ASSISTANT_AI==='on'?askAssistant:undefined} answer={voiceAnswer} onReport={voiceReport} onNavigate={t=>{if(t==='finance'||t==='incomes'||t==='businesses'||t==='expenses'){setFinanceView(t==='incomes'?'entradas':t==='businesses'?'empresas':t==='expenses'?'saidas':'resumo');setTab('expenses')}else setTab(t);setShowAssistant(false)}} onCreatePerson={createPerson} onCreateLoan={createLoan} onCreatePayment={createPayment} onCreateExpense={createExpense}/></Modal>}
   {detail&&(()=>{const b=balanceOf(detail);const t=loanTerms(detail);const lf=describeLateFee(loanLateFee(detail));const pays=payments.filter(p=>p.receivable_id===detail.id);const insts=usesCalc(detail)?installments.filter(i=>i.receivable_id===detail.id):[];const st=b.outstanding<=0?'paid':b.overdue>0?'late':b.paid>0?'partial':'open';return <Modal title={detail.title} onClose={()=>setDetailId(null)}><div className="detail-head"><b>{personNameOf(detail.person_id)}</b><span className={'status '+st}>{statusLabel(b)}{b.overdue>0&&b.daysLate?` há ${b.daysLate} dia(s)`:''}</span></div><div className="detail-grid"><div><span>Emprestado</span><b>{money(Number(detail.principal))}</b></div><div><span>Recebido</span><b className="positive">{money(b.paid)}</b></div>{(t.enabled||b.lateFee>0)&&<><div><span>Juros gerados</span><b>{money(b.interest)}</b></div><div><span>Atraso gerado</span><b className={b.lateFee>0?'late':''}>{money(b.lateFee)}</b></div></>}<div><span>Data do empréstimo</span><b>{dateBR(detail.start_date)}</b></div><div><span>Vencimento</span><b>{insts.length?insts.length+' parcelas':dateBR(detail.due_date)}</b></div><div className="full"><span>Falta receber</span><b className="big">{money(b.outstanding)}</b><small>{describeTerms(t,Number(detail.monthly_interest_rate))}{lf?' · '+lf:''}</small></div></div>
   {insts.length>0&&<><h4 className="detail-title">Parcelas</h4><div className="pay-list">{insts.map(i=><div key={i.id} className="pay-row"><div><b>{i.installment_number}ª · {money(Number(i.amount_due))}</b><small>vence {dateBR(i.due_date)}</small></div>{i.due_date<today()&&b.overdue>0?<span className="status late">Vencida</span>:null}</div>)}</div></>}
   <h4 className="detail-title">Recebimentos</h4>{pays.length===0?<Empty text="Nenhum recebimento lançado."/>:<div className="pay-list">{pays.map(p=><div key={p.id} className="pay-row"><div><b>{money(Number(p.amount))}</b><small>{dateBR(p.payment_date)}{p.notes?' · '+p.notes:''}</small></div><button className="icon-mini danger" aria-label="Excluir recebimento" onClick={()=>deletePayment(p)}><Trash2 size={14}/></button></div>)}</div>}
@@ -281,14 +464,18 @@ export default function App(){
   {loanEdit&&<Modal title="Editar registro" onClose={()=>setLoanEdit(null)}><form onSubmit={saveLoanEdit} className="form-stack"><label>Pessoa<select value={loanEdit.person_id} onChange={e=>setLoanEdit({...loanEdit,person_id:e.target.value})} required>{people.map(p=><option value={p.id} key={p.id}>{p.full_name}</option>)}</select></label><label>Descrição<input value={loanEdit.title} onChange={e=>setLoanEdit({...loanEdit,title:e.target.value})} required/></label>{!loanEdit.hasInstallments&&<label>Vencimento<input type="date" value={loanEdit.due_date} onChange={e=>setLoanEdit({...loanEdit,due_date:e.target.value})}/></label>}<small className="hint">Valor, juros e parcelas ficam como foram combinados. Para mudar essas condições, exclua o registro e cadastre de novo.</small><button className="primary wide" disabled={busy}>Salvar alterações</button></form></Modal>}
   {showPerson&&<Modal title={editPersonId?'Editar pessoa':'Cadastrar pessoa'} onClose={()=>{setShowPerson(false);setEditPersonId(null)}}><form onSubmit={addPerson} className="form-stack"><label>Nome completo<input value={personName} onChange={e=>setPersonName(e.target.value)} required placeholder="Nome da pessoa"/></label><label>Telefone (opcional)<input value={personPhone} onChange={e=>setPersonPhone(e.target.value)} placeholder="(00) 00000-0000" inputMode="tel"/></label><button className="primary wide">{editPersonId?'Salvar alterações':'Salvar pessoa'}</button></form></Modal>}
   {showLoan&&<Modal title="Registrar valor emprestado" onClose={()=>setShowLoan(false)}><form onSubmit={addLoan} className="form-stack"><label>Pessoa<select value={loanPerson} onChange={e=>setLoanPerson(e.target.value)} required><option value="">Selecione uma pessoa</option>{people.map(p=><option value={p.id} key={p.id}>{p.full_name}</option>)}</select>{people.length===0&&<small>Cadastre uma pessoa antes de continuar.</small>}</label><label>Descrição<input value={loanTitle} onChange={e=>setLoanTitle(e.target.value)} required placeholder="Ex.: Empréstimo pessoal"/></label><label>Valor emprestado (R$)<input type="number" min="0.01" step="0.01" value={loanAmount} onChange={e=>setLoanAmount(e.target.value)} required placeholder="0,00"/></label><label>Data do empréstimo<input type="date" value={loanStart} onChange={e=>setLoanStart(e.target.value)} required/></label><PlanChoice value={loanPlan} onChange={setLoanPlan} amount={Number(loanAmount)} idPrefix="loan" withInstallments/><label>{loanPlan.installments?'Vencimento da 1ª parcela':planOf(loanPlan.terms)==='interest_only'?'Data para devolver o valor (opcional)':'Data de vencimento (opcional)'}<input type="date" value={loanDue} onChange={e=>setLoanDue(e.target.value)}/>{planOf(loanPlan.terms)==='interest_only'&&<small>Os juros vencem todo mês no mesmo dia do empréstimo.</small>}{loanPlan.installments?<small>Se ficar em branco, a 1ª parcela vence 1 mês após o empréstimo.</small>:null}</label><button className="primary wide" disabled={people.length===0}>Salvar registro</button></form></Modal>}
-  {showExpense&&<Modal title={editExpenseId?'Editar despesa':'Registrar despesa'} onClose={()=>{setShowExpense(false);setEditExpenseId(null)}}><form onSubmit={addExpense} className="form-stack"><label>Descrição<input value={expenseName} onChange={e=>setExpenseName(e.target.value)} required placeholder="Ex.: Conta de energia"/></label><label>Valor (R$)<input type="number" min="0.01" step="0.01" value={expenseAmount} onChange={e=>setExpenseAmount(e.target.value)} required placeholder="0,00"/></label><label>Data<input type="date" value={expenseDate} onChange={e=>setExpenseDate(e.target.value)} required/></label><label>Categoria<select value={expenseCategory} onChange={e=>setExpenseCategory(e.target.value)}>{CATEGORIES.map(c=><option key={c}>{c}</option>)}</select></label><button className="primary wide" disabled={busy}>{editExpenseId?'Salvar alterações':'Salvar despesa'}</button></form></Modal>}
+  {showExpense&&<Modal title={editExpenseId?'Editar saída':'Registrar saída'} onClose={()=>{setShowExpense(false);setEditExpenseId(null)}}><form onSubmit={addExpense} className="form-stack"><label>Descrição<input value={expenseName} onChange={e=>setExpenseName(e.target.value)} required placeholder="Ex.: Conta de energia"/></label><label>Valor (R$)<input type="number" min="0.01" step="0.01" value={expenseAmount} onChange={e=>setExpenseAmount(e.target.value)} required placeholder="0,00"/></label><label>Data<input type="date" value={expenseDate} onChange={e=>setExpenseDate(e.target.value)} required/></label><label>Categoria<select value={expenseCategory} onChange={e=>setExpenseCategory(e.target.value)}>{CATEGORIES.map(c=><option key={c}>{c}</option>)}</select></label>{financeReady&&<label>De quem é o gasto<select value={expenseBusiness} onChange={e=>setExpenseBusiness(e.target.value)}><option value="">Pessoal</option>{businesses.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></label>}<button className="primary wide" disabled={busy}>{editExpenseId?'Salvar alterações':'Salvar saída'}</button></form></Modal>}
   {showPayment&&<Modal title="Registrar recebimento" onClose={()=>setShowPayment(null)}><div className="payment-summary"><span>Saldo pendente</span><b>{money(outstanding(showPayment))}</b></div>{(()=>{const b=balanceOf(showPayment);const t=loanTerms(showPayment);const lf=describeLateFee(loanLateFee(showPayment));return <div className="loan-breakdown"><div><span>Condição</span><b className={t.enabled?'on':''}>{describeTerms(t,Number(showPayment.monthly_interest_rate))}{installmentCount(showPayment)?` · ${installmentCount(showPayment)}x`:''}</b></div>{lf&&<div><span>Atraso</span><b>{lf}</b></div>}<div><span>Valor emprestado em aberto</span><b>{money(b.principalOutstanding)}</b></div>{t.enabled&&<div><span>Juros em aberto</span><b>{money(b.interestOutstanding)}</b></div>}{b.lateFee>0&&<div><span>Atraso em aberto</span><b className="late">{money(b.lateFeeOutstanding)}</b></div>}{b.overdue>0&&<div><span>Vencido{b.daysLate?` há ${b.daysLate} dia(s)`:''}</span><b className="late">{money(b.overdue)}</b></div>}<div><span>Já recebido</span><b>{money(b.paid)}</b></div><small className="breakdown-note">O pagamento quita primeiro o atraso, depois os juros e por último o valor emprestado.</small></div>})()}<form onSubmit={addPayment} className="form-stack"><label>Valor recebido (R$)<input type="number" min="0.01" max={outstanding(showPayment)} step="0.01" inputMode="decimal" value={paymentAmount} onChange={e=>setPaymentAmount(e.target.value)} required placeholder="0,00"/></label><button type="button" className="text-button left" onClick={()=>setPaymentAmount(String(outstanding(showPayment)))}>Quitar tudo ({money(outstanding(showPayment))})</button><label>Data do recebimento<input type="date" value={paymentDate} max={today()} onChange={e=>setPaymentDate(e.target.value)} required/></label><label>Observação (opcional)<input value={paymentNotes} onChange={e=>setPaymentNotes(e.target.value)} placeholder="Ex.: Pix, dinheiro..."/></label><button className="primary wide">Confirmar recebimento</button></form></Modal>}
   </div>
 }
 function Stat({icon:Icon,label,value,tone,detail}:any){return <div className="stat-card"><div className={'stat-icon '+tone}><Icon size={19}/></div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>}
-function Empty({text}:{text:string}){return <div className="empty">{text}</div>}
-function LoanTable({rows,people,balanceOf,installmentCount,onPay,onOpen}:{rows:Receivable[];people:Person[];balanceOf:(r:Receivable)=>LoanBalance;installmentCount:(r:Receivable)=>number;onPay:(r:Receivable)=>void;onOpen:(r:Receivable)=>void}){
- return <div className="table-wrap"><table><thead><tr><th>Pessoa</th><th>Descrição</th><th>Vencimento</th><th>Emprestado</th><th>Juros/atraso</th><th>Recebido</th><th>Pendente</th><th>Status</th><th></th></tr></thead><tbody>{rows.map(r=>{const b=balanceOf(r);const t=loanTerms(r);const paid=b.paid;const due=b.outstanding;return <tr key={r.id} className="clickable" onClick={()=>onOpen(r)}><td><b>{people.find(p=>p.id===r.person_id)?.full_name||'Pessoa'}</b></td><td>{r.title}<small className="subline"><span className={'interest-tag '+(t.enabled?'on':'off')}>{describeTerms(t,Number(r.monthly_interest_rate))}{installmentCount(r)?` · ${installmentCount(r)}x`:''}</span>{loanLateFee(r).enabled&&<span className="interest-tag off"> · {describeLateFee(loanLateFee(r))}</span>}</small></td><td>{dateBR(r.due_date)}</td><td>{money(Number(r.principal))}</td><td className="amount">{t.enabled||b.lateFee>0?money(b.interest+b.lateFee):'—'}{b.lateFee>0&&<small className="subline late">{money(b.lateFee)} de atraso</small>}</td><td className="amount positive">{money(paid)}</td><td className="amount">{money(due)}</td><td><span className={'status '+(due===0?'paid':b.overdue>0?'late':paid>0?'partial':'open')}>{due===0?'Quitado':b.overdue>0?'Atrasado'+(b.daysLate?` ${b.daysLate}d`:''):paid>0?'Parcial':'Em aberto'}</span></td><td>{due>0&&<button className="small-action" onClick={e=>{e.stopPropagation();onPay(r)}}>Receber</button>}</td></tr>})}</tbody></table>{rows.length===0&&<Empty text="Nenhum registro encontrado."/>}</div>
+function LoanTable({rows,people,balanceOf,installmentCount,dueOf,onPay,onOpen}:{rows:Receivable[];people:Person[];balanceOf:(r:Receivable)=>LoanBalance;installmentCount:(r:Receivable)=>number;dueOf:(r:Receivable)=>string|undefined;onPay:(r:Receivable)=>void;onOpen:(r:Receivable)=>void}){
+ const nameOf=(r:Receivable)=>people.find(p=>p.id===r.person_id)?.full_name||'Pessoa'
+ const statusOf=(b:LoanBalance)=>({cls:b.outstanding===0?'paid':b.overdue>0?'late':b.paid>0?'partial':'open',label:b.outstanding===0?'Quitado':b.overdue>0?'Atrasado'+(b.daysLate?` ${b.daysLate}d`:''):b.paid>0?'Parcial':'Em aberto'})
+ const dueCell=(r:Receivable,b:LoanBalance)=>b.outstanding===0?'—':b.overdue>0?<span className="late">Vencido</span>:dueOf(r)?dateBR(dueOf(r)):'Sem data'
+ const terms=(r:Receivable)=>{const t=loanTerms(r);return <small className="subline"><span className={'interest-tag '+(t.enabled?'on':'off')}>{describeTerms(t,Number(r.monthly_interest_rate))}{installmentCount(r)?` · ${installmentCount(r)}x`:''}</span>{loanLateFee(r).enabled&&<span className="interest-tag off"> · {describeLateFee(loanLateFee(r))}</span>}</small>}
+ return <><div className="table-wrap loan-table"><table><thead><tr><th>Pessoa</th><th>Descrição</th><th>Próx. vencimento</th><th>Emprestado</th><th>Juros/atraso</th><th>Recebido</th><th>Pendente</th><th>Status</th><th></th></tr></thead><tbody>{rows.map(r=>{const b=balanceOf(r);const t=loanTerms(r);const st=statusOf(b);return <tr key={r.id} className="clickable" onClick={()=>onOpen(r)}><td><b>{nameOf(r)}</b></td><td>{r.title}{terms(r)}</td><td>{dueCell(r,b)}</td><td>{money(Number(r.principal))}</td><td className="amount">{t.enabled||b.lateFee>0?money(b.interest+b.lateFee):'—'}{b.lateFee>0&&<small className="subline late">{money(b.lateFee)} de atraso</small>}</td><td className="amount positive">{money(b.paid)}</td><td className="amount">{money(b.outstanding)}</td><td><span className={'status '+st.cls}>{st.label}</span></td><td>{b.outstanding>0&&<button className="small-action" onClick={e=>{e.stopPropagation();onPay(r)}}>Receber</button>}</td></tr>})}</tbody></table>{rows.length===0&&<Empty text="Nenhum registro encontrado."/>}</div>
+ <div className="loan-cards">{rows.map(r=>{const b=balanceOf(r);const st=statusOf(b);return <div key={r.id} className="loan-card" role="button" tabIndex={0} onClick={()=>onOpen(r)}><div className="loan-card-top"><div><b>{nameOf(r)}</b><span>{r.title}</span></div><span className={'status '+st.cls}>{st.label}</span></div>{terms(r)}<div className="loan-card-nums"><div><span>Pendente</span><b>{money(b.outstanding)}</b></div><div><span>Recebido</span><b className="positive">{money(b.paid)}</b></div><div><span>Próx. venc.</span><b>{dueCell(r,b)}</b></div></div>{b.outstanding>0&&<button className="small-action wide" onClick={e=>{e.stopPropagation();onPay(r)}}>Receber</button>}</div>})}{rows.length===0&&<Empty text="Nenhum registro encontrado."/>}</div></>
 }
 function PlanChoice({value,onChange,amount,idPrefix,withInstallments}:{value:LoanPlan;onChange:(v:LoanPlan)=>void;amount?:number;idPrefix:string;withInstallments?:boolean}){
  const t=value.terms, lf=value.lateFee, plan=planOf(t)
@@ -313,6 +500,3 @@ function PlanChoice({value,onChange,amount,idPrefix,withInstallments}:{value:Loa
   </div>}
  </div>
 }
-function Modal({title,children,onClose}:{title:string;children:ReactNode;onClose:()=>void}){
- useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',k);return ()=>window.removeEventListener('keydown',k)},[onClose])
- return <div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><div className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-head"><h3>{title}</h3><button className="icon-button" onClick={onClose} aria-label="Fechar"><X size={18}/></button></div>{children}</div></div>}
