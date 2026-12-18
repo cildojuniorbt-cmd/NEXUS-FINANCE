@@ -230,7 +230,7 @@ export default function App(){
   async function signInWithGoogle(){
     if(!supabase)return
     setAuthError('')
-    const {error}=await supabase.auth.signInWithOAuth({provider:'google',options:{redirectTo:window.location.origin}})
+    const {error}=await supabase.auth.signInWithOAuth({provider:'google',options:{redirectTo:new URL('.',window.location.href).href}})
     if(error)setAuthError(error.message.includes('provider is not enabled')?'Login com Google ainda não foi ativado no Supabase (Authentication → Providers → Google).':error.message)
   }
   async function createPerson(name:string,phone:string):Promise<string|null>{
